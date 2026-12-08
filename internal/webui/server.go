@@ -73,6 +73,9 @@ type Server struct {
 	storage  StorageObserver
 	apiStats EndpointStatsProvider
 	events   *EventLog
+	// cloud sets and reads camera properties through the Wyze cloud
+	// (local patch 2026-12-06: night vision over HTTP). Optional.
+	cloud CloudControl
 	// authPhoneID returns the current Wyze PhoneID for /kvs-config
 	// responses. Optional — nil leaves phone_id empty, which whep_proxy
 	// tolerates.
@@ -101,6 +104,16 @@ type StorageObserver interface {
 type EndpointStatsProvider interface {
 	EndpointStats() []wyzeapi.EndpointStats
 }
+
+// CloudControl is the part of the Wyze cloud client the camera
+// property routes need (local patch 2026-12-06).
+type CloudControl interface {
+	SetProperty(cam wyzeapi.CameraInfo, pid, pvalue string) error
+	GetDeviceInfo(cam wyzeapi.CameraInfo) ([]map[string]interface{}, error)
+}
+
+// SetCloudControl wires the Wyze cloud client for /api/cameras/{name}/night_vision.
+func (s *Server) SetCloudControl(c CloudControl) { s.cloud = c }
 
 // SetMetricsSources wires the four pluggable observability sources
 // used by the /metrics page and /api/metrics endpoint. Any nil is

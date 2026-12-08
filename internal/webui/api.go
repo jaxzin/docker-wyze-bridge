@@ -127,6 +127,36 @@ func (s *Server) handleAPICameraAction(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, map[string]string{"status": "ok", "quality": body.Quality})
 
+	case action == "properties" && r.Method == "GET":
+		// Local patch 2026-12-06 (read-only). The camera's Wyze cloud property list, to find which
+		// property carries night vision. Only short plain numbers are shown; anything else is
+		// replaced by its length, so addresses, names and keys never leave the bridge.
+		if s.cloud == nil {
+			writeJSONError(w, http.StatusServiceUnavailable, "Wyze cloud client not wired")
+			return
+		}
+		props, err := s.cloud.GetDeviceInfo(cam.GetInfo())
+		if err != nil {
+			writeJSONError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		out := map[string]string{}
+		for _, p := range props {
+			pid, _ := p["pid"].(string)
+			v := fmt.Sprint(p["value"])
+			plain := len(v) > 0 && len(v) <= 4
+			for _, ch := range v {
+				if (ch < '0' || ch > '9') && ch != '-' {
+					plain = false
+				}
+			}
+			if !plain {
+				v = fmt.Sprintf("<%d chars>", len(v))
+			}
+			out[pid] = v
+		}
+		writeJSON(w, out)
+
 	case action == "audio" && r.Method == "POST":
 		var body struct {
 			Enabled bool `json:"enabled"`

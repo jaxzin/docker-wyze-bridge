@@ -221,6 +221,7 @@ func main() {
 	// Wire the observability sources into the WebUI. All four are
 	// optional so the server can still boot if any were nil.
 	webServer.SetMetricsSources(recMgr, storageSampler, apiClient, eventLog)
+	webServer.SetCloudControl(apiClient) // local patch 2026-12-06: night vision over HTTP
 
 	// Record recording-state flips as events + publish over SSE so the
 	// metrics page's table cell updates without a full reload, and
