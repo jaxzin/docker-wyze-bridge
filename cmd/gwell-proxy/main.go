@@ -93,6 +93,7 @@ func (tc *tokenCache) isValid() bool {
 // and (c) accumulate bytesIn/bytesOut so the session-end summary can
 // answer "did we get any video at all?" in one log line.
 type writeTracker struct {
+	onFirst   func()
 	inner     *stream.FFmpegPublisher
 	dump      io.WriteCloser // nil when --dump-h264 isn't set
 	lastWrite atomic.Int64   // unix nano
@@ -110,7 +111,9 @@ func (w *writeTracker) Write(p []byte) (int, error) {
 
 	n, err := w.inner.Write(p)
 	if n > 0 {
-		w.lastWrite.Store(time.Now().UnixNano())
+		if w.lastWrite.Swap(time.Now().UnixNano()) == 0 && w.onFirst != nil {
+			w.onFirst()
+		}
 		w.bytesOut.Add(uint64(n))
 	}
 	return n, err
@@ -165,6 +168,7 @@ func main() {
 	ffmpegLogLevel := flag.String("ffmpeg-loglevel", "warning", "ffmpeg -loglevel (quiet/panic/fatal/error/warning/info/verbose/debug/trace); debug spams thousands of lines/second")
 	deadmanTimeout := flag.Duration("deadman-timeout", 2*time.Minute, "max no-data interval before forcing reconnect")
 	flag.Parse()
+	enableDuoEvents()
 
 	log.SetFlags(log.Ldate | log.Ltime | log.Lmicroseconds)
 	log.Println("[main] Wyze GWell P2P proxy starting")
@@ -418,14 +422,22 @@ func runCamera(client *wyzeShimClient, reg *registry, cameraID string,
 // streamCamera runs a single streaming session for one camera.
 // It acquires connectMu to serialize the P2P handshake phase.
 func streamCamera(client *wyzeShimClient, reg *registry, cameraID string,
-	rtspHost string, rtspPort int, dumpDir string, ffmpegLogLevel string, deadmanTimeout time.Duration, stopCh chan struct{}) error {
+	rtspHost string, rtspPort int, dumpDir string, ffmpegLogLevel string, deadmanTimeout time.Duration, stopCh chan struct{}) (result error) {
 
 	// Get device info for stream name and LAN IP
+	began := time.Now()
 	info, err := client.GetDeviceInfo(cameraID)
 	if err != nil {
 		return fmt.Errorf("get device info: %w", err)
 	}
 
+	events := newDuoEvents(duoOutput, info.StreamName, began)
+	defer func() {
+		if result != nil {
+			events.event("retry")
+		}
+	}()
+	events.event("waiting")
 	streamName := info.StreamName
 	if streamName == "" {
 		streamName = cameraID
@@ -443,6 +455,7 @@ func streamCamera(client *wyzeShimClient, reg *registry, cameraID string,
 	// Start ffmpeg publisher
 	ffmpeg, err := stream.StartFFmpegPublisher(streamPath, rtspHost, rtspPort, ffmpegLogLevel)
 	if err != nil {
+		events.event("publisher_error")
 		return fmt.Errorf("start ffmpeg: %w", err)
 	}
 	defer ffmpeg.Close()
@@ -452,7 +465,7 @@ func streamCamera(client *wyzeShimClient, reg *registry, cameraID string,
 	// tracking last-write time for the deadman switch and byte counts
 	// for the session-end summary.
 	tracker := &writeTracker{inner: ffmpeg}
-	tracker.lastWrite.Store(time.Now().UnixNano())
+	tracker.onFirst = func() { events.event("first_video") }
 	defer tracker.Close()
 	// Session-end summary — one log line tells you whether the session
 	// produced any video without having to `stat` the dump file.
@@ -487,6 +500,8 @@ func streamCamera(client *wyzeShimClient, reg *registry, cameraID string,
 	// on the P2P server.
 	log.Printf("[%s] Waiting for connect lock...", cameraID)
 	connectMu.Lock()
+	connectedAt := time.Now()
+	events.event("connect")
 	log.Printf("[%s] Acquired connect lock, starting P2P session", cameraID)
 	// This session will be the account's newest; the control session (if
 	// any) stops answering, so retire it now.
@@ -500,6 +515,7 @@ func streamCamera(client *wyzeShimClient, reg *registry, cameraID string,
 		CameraLanIP: info.LanIP,
 		DeviceName:  cameraID,
 		H264Writer:  tracker,
+		OnStage:     events.event,
 		Devices:     devices,
 	})
 	// Control is registered by stream name. It runs on a dedicated control
@@ -527,13 +543,28 @@ func streamCamera(client *wyzeShimClient, reg *registry, cameraID string,
 	}()
 	// === END SERIALIZED SECTION ===
 
-	// Monitor: deadman switch + ffmpeg health + stop signal
+	// Recheck the latest successful write at each deadline. No per-packet timers.
+	deadline := time.NewTimer(deadmanTimeout)
+	defer deadline.Stop()
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 
 	for {
 		select {
+		case <-deadline.C:
+			if remaining := tracker.remaining(connectedAt, time.Now(), deadmanTimeout); remaining > 0 {
+				deadline.Reset(remaining)
+				continue
+			}
+			if tracker.lastWriteTime().IsZero() {
+				events.event("no_video")
+			} else {
+				events.event("video_stalled")
+			}
+			sess.Close()
+			return fmt.Errorf("deadman timeout: no stream data for %s", deadmanTimeout)
 		case err := <-errCh:
+			events.event("session_error")
 			return fmt.Errorf("session ended: %w", err)
 
 		case <-stopCh:
@@ -543,15 +574,9 @@ func streamCamera(client *wyzeShimClient, reg *registry, cameraID string,
 		case <-ticker.C:
 			// Check ffmpeg health
 			if !ffmpeg.Alive() {
+				events.event("publisher_error")
 				sess.Close()
 				return fmt.Errorf("ffmpeg process died")
-			}
-
-			// Deadman switch: no data for too long
-			last := tracker.lastWriteTime()
-			if !last.IsZero() && time.Since(last) > deadmanTimeout {
-				sess.Close()
-				return fmt.Errorf("deadman timeout: no stream data for %s", deadmanTimeout)
 			}
 		}
 	}

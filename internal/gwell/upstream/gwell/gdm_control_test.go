@@ -693,6 +693,11 @@ func TestGDMControlConcurrentRequestsOverlapReads(t *testing.T) {
 	}
 	got := 0
 	real := time.Now().Add(10 * time.Second)
+	// Queue the concurrent calls before advancing the fake camera. Otherwise
+	// step's second tick can admit and complete a job between observations.
+	for len(h.c.jobs) < n && time.Now().Before(real) {
+		runtime.Gosched()
+	}
 	maxReads, maxActive := 0, 0
 	for got < n && time.Now().Before(real) {
 		select {

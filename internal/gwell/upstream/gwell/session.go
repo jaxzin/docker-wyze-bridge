@@ -108,6 +108,7 @@ func (f *Frame) SubTypeName() string {
 
 // SessionConfig configures a new P2P camera session.
 type SessionConfig struct {
+	OnStage     func(string) // optional, fixed stage names only
 	Token       *AccessToken
 	ServerAddr  string       // P2P server address (auto-discovered if empty)
 	CameraLanIP string       // camera's LAN IP for direct connection
@@ -235,6 +236,12 @@ func DiscoverDevices(token *AccessToken) (*DiscoveryResult, error) {
 	}, nil
 }
 
+func (s *Session) stage(name string) {
+	if s.cfg.OnStage != nil {
+		s.cfg.OnStage(name)
+	}
+}
+
 // SetStreamCallback is kept for compatibility but H264Writer is preferred.
 func (s *Session) SetStreamCallback(cb func(data []byte, mediaType string)) {}
 
@@ -281,6 +288,7 @@ func (s *Session) Run(deviceID string) error {
 		return fmt.Errorf("certify: %w", err)
 	}
 
+	s.stage("certified")
 	// Phase 3: InitInfoMsg → device list + routing session ID.
 	// Pre-populate devices so initInfo won't fail if P2P server skips 0xA7
 	// (happens when multiple sessions from same account connect).
@@ -298,11 +306,13 @@ func (s *Session) Run(deviceID string) error {
 	// Phase 5: Subscribe
 	s.subscribe()
 
+	s.stage("subscribed")
 	// Phase 6: CALLING
 	if err := s.calling(); err != nil {
 		return fmt.Errorf("calling: %w", err)
 	}
 
+	s.stage("transport")
 	// Phase 7: MTP transport + KCP stream
 	return s.streamLoop()
 }
@@ -1388,6 +1398,7 @@ func (s *Session) streamLoop() error {
 						s.addLanMTPAddr(fromAddr)
 						// Lock best LAN addr during INITREQ phase too
 						if isCameraLanIP(fromAddr.IP) && s.bestLanAddr == nil {
+							s.stage("first_lan")
 							s.bestLanAddr = &net.UDPAddr{IP: append(net.IP(nil), fromAddr.IP...), Port: fromAddr.Port}
 							log.Printf("%s locked bestLanAddr: %s", s.prefix, s.bestLanAddr)
 						}
@@ -1489,6 +1500,7 @@ func (s *Session) streamLoop() error {
 		return fmt.Errorf("INITREQ: no ACCEPT after 60s")
 	}
 
+	s.stage("accepted")
 	// The INITREQ retry loop sent KCP segments manually (bypassing ctrlKCP),
 	// so ctrlKCP's sndNxt is still 0 while the camera has already received
 	// sn 0..kcpSN-1. Without this sync, ctrlKCP.Send() would reuse sn=0
@@ -1687,6 +1699,7 @@ func (s *Session) streamLoop() error {
 					// Lock onto the LAN address that's actually sending us data
 					// SDK equivalent: mtpSession+0x5c (best addr from meter probing)
 					if isCameraLanIP(fromAddr.IP) && s.bestLanAddr == nil {
+						s.stage("first_lan")
 						s.bestLanAddr = &net.UDPAddr{IP: append(net.IP(nil), fromAddr.IP...), Port: fromAddr.Port}
 						log.Printf("%s locked bestLanAddr: %s", s.prefix, s.bestLanAddr)
 					}
@@ -1711,32 +1724,10 @@ func (s *Session) streamLoop() error {
 			// Feed MTP to KCP
 			sessCmd := FeedMTPToKCP(buf, n, s.dataKCP, s.ctrlKCP, s.convData, s.convCtrl)
 
-			// Direct ACK for every PUSH (helps with reliability)
-			{
-				mPayOff := MTPPayloadOffset(buf[1])
-				if n >= mPayOff+8 && buf[mPayOff] == 0x00 {
-					mcmd := buf[mPayOff+1]
-					if mcmd == 0x01 || mcmd == 0x02 || mcmd == 0x04 || mcmd == 0x06 || mcmd == 0x21 || mcmd == 0x24 || mcmd == 0x25 {
-						msLen := binary.LittleEndian.Uint16(buf[mPayOff+2 : mPayOff+4])
-						mPayOff += int(msLen)
-					}
-				}
-				off := mPayOff
-				for off+24 <= n {
-					kcpCmd := buf[off+4]
-					if kcpCmd == 81 {
-						kcpConv := binary.LittleEndian.Uint32(buf[off : off+4])
-						kcpSN2 := binary.LittleEndian.Uint32(buf[off+12 : off+16])
-						kcpTS := binary.LittleEndian.Uint32(buf[off+8 : off+12])
-						ackSeg := BuildKCPAckSegment(kcpConv, kcpSN2, kcpTS, s.dataKCP.RcvNxt())
-						ackMTP := BuildMTPFrame(ackSeg, false)
-						if fromAddr != nil {
-							pc.WriteToUDP(ackMTP, fromAddr)
-						}
-					}
-					segLen := binary.LittleEndian.Uint32(buf[off+20 : off+24])
-					off += 24 + int(segLen)
-				}
+			if fromAddr != nil {
+				s.directACKs(buf[:n], func(ack []byte) {
+					pc.WriteToUDP(BuildMTPFrame(ack, false), fromAddr)
+				})
 			}
 
 			// Handle meter req — camera sent us a meter probe, we respond with ACK

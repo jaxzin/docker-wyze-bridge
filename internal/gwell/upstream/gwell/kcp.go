@@ -585,10 +585,7 @@ func (kcp *KCPConn) flushLocked() {
 		seg.sn = kcp.ackList[i]
 		seg.ts = kcp.ackList[i+1]
 		seg.una = kcp.rcvNxt
-		seg.wnd = uint16(kcp.rcvWnd - uint32(len(kcp.rcvQueue)))
-		if seg.wnd < 0 {
-			seg.wnd = 0
-		}
+		seg.wnd = kcp.availableWindow()
 		seg.frg = 0
 		seg.data = nil
 		offset += encodeSeg(buf[offset:], seg)
@@ -610,7 +607,7 @@ func (kcp *KCPConn) flushLocked() {
 			}
 			kcp.tsProbe = current + kcp.probeWait
 			kcp.probe |= IKCP_ASK_SEND
-		}
+			}
 	} else {
 		kcp.tsProbe = 0
 		kcp.probeWait = 0
@@ -625,7 +622,7 @@ func (kcp *KCPConn) flushLocked() {
 		seg.sn = 0
 		seg.ts = current
 		seg.una = kcp.rcvNxt
-		seg.wnd = uint16(kcp.rcvWnd - uint32(len(kcp.rcvQueue)))
+		seg.wnd = kcp.availableWindow()
 		seg.frg = 0
 		seg.data = nil
 		offset += encodeSeg(buf[offset:], seg)
@@ -640,7 +637,7 @@ func (kcp *KCPConn) flushLocked() {
 		seg.sn = 0
 		seg.ts = current
 		seg.una = kcp.rcvNxt
-		seg.wnd = uint16(kcp.rcvWnd - uint32(len(kcp.rcvQueue)))
+		seg.wnd = kcp.availableWindow()
 		seg.frg = 0
 		seg.data = nil
 		offset += encodeSeg(buf[offset:], seg)
@@ -662,7 +659,7 @@ func (kcp *KCPConn) flushLocked() {
 		newseg.ts = current
 		newseg.sn = kcp.sndNxt
 		newseg.una = kcp.rcvNxt
-		newseg.wnd = uint16(kcp.rcvWnd - uint32(len(kcp.rcvQueue)))
+		newseg.wnd = kcp.availableWindow()
 		newseg.resendts = current
 		newseg.rto = uint32(kcp.rxRto)
 		newseg.xmit = 0
@@ -712,7 +709,7 @@ func (kcp *KCPConn) flushLocked() {
 		if needSend {
 			segment.ts = current
 			segment.una = kcp.rcvNxt
-			segment.wnd = uint16(kcp.rcvWnd - uint32(len(kcp.rcvQueue)))
+			segment.wnd = kcp.availableWindow()
 
 			need := IKCP_OVERHEAD + len(segment.data)
 			if offset+need > int(kcp.mtu) {
@@ -732,7 +729,7 @@ func (kcp *KCPConn) flushLocked() {
 				}
 			}
 		}
-	}
+				}
 
 	// Flush remaining buffer
 	flushBuf()
@@ -841,7 +838,7 @@ func (kcp *KCPConn) updateRTO(rtt int32) {
 	}
 	rto := kcp.rxSrtt + max32i(int32(kcp.interval), 4*kcp.rxRttval)
 	kcp.rxRto = ibound(int32(kcp.rxMinRto), rto, IKCP_RTO_MAX)
-}
+	}
 
 // Utility functions
 func itimediff(later, earlier uint32) int32 {

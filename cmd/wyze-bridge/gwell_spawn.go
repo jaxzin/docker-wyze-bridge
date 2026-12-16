@@ -16,6 +16,15 @@ import (
 	"github.com/IDisposable/docker-wyze-bridge/internal/config"
 )
 
+// Keep the original writer alive across helper retries. stdout and stderr
+// remain suppressed by the deployment, even on early startup failures.
+var duoEventPipe = func() *os.File {
+	if os.Getenv("DUO_EVENT_PIPE") != "3" {
+		return nil
+	}
+	return os.NewFile(3, "duo-events")
+}()
+
 // spawnGwellProxy runs the gwell-proxy subprocess for the lifetime of
 // ctx, restarting it on unexpected exit. The proxy discovers Gwell
 // cameras via our /internal/wyze shim and RTSP-PUSHes their H.264 to
@@ -113,6 +122,9 @@ func runGwellProxyOnce(ctx context.Context, bin, shimURL, rtspHost string, rtspP
 		args = append(args, "--deadman-timeout", deadmanTimeout.String())
 	}
 	cmd := exec.CommandContext(ctx, bin, args...)
+	if duoEventPipe != nil {
+		cmd.ExtraFiles = []*os.File{duoEventPipe}
+	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return fmt.Errorf("stdout pipe: %w", err)
