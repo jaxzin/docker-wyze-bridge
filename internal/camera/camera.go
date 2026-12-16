@@ -12,7 +12,7 @@ import (
 type State int
 
 const (
-	StateOffline     State = iota
+	StateOffline State = iota
 	StateDiscovering
 	StateConnecting
 	StateStreaming
@@ -55,6 +55,7 @@ type Camera struct {
 	// pins this camera to the WebRTC path. Sticky for the process
 	// lifetime; a restart re-probes TUTK from scratch.
 	forceWebRTC bool
+	video       videoWatch
 	mu          sync.RWMutex
 }
 

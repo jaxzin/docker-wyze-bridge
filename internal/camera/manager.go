@@ -226,7 +226,7 @@ func (m *Manager) ConnectAll(ctx context.Context) {
 	var toConnect []*Camera
 	for _, c := range m.cameras {
 		state := c.GetState()
-		if state == StateOffline || state == StateError {
+		if state == StateOffline || (state == StateError && c.retryAllowed(time.Now())) {
 			toConnect = append(toConnect, c)
 		}
 	}
@@ -332,6 +332,10 @@ func (m *Manager) streamSourceFor(cam *Camera) (url, protocol string) {
 
 // HealthCheck polls go2rtc for stream status and reconnects dead streams.
 func (m *Manager) HealthCheck(ctx context.Context) {
+	m.healthCheckAt(ctx, time.Now())
+}
+
+func (m *Manager) healthCheckAt(ctx context.Context, now time.Time) {
 	go2rtc := m.go2rtcClient()
 	if go2rtc == nil {
 		return
@@ -369,6 +373,15 @@ func (m *Manager) HealthCheck(ctx context.Context) {
 		}
 
 		info, ok := streams[cam.Name()]
+		if ok && info == nil {
+			cam.videoStalled(now, nil)
+			continue
+		}
+		if cam.videoStalled(now, info) && ctx.Err() == nil {
+			m.log.Warn().Str("cam", cam.Name()).Msg("video packets stalled, reconnecting stream")
+			m.connectCamera(ctx, cam)
+			continue
+		}
 		if !ok || len(info.Producers) == 0 {
 			// Route through StateError with backoff so reconnectErrored's
 			// 10s ticker picks it up. Marking StateOffline used to leave
@@ -474,7 +487,7 @@ func (m *Manager) reconnectErrored(ctx context.Context) {
 			backoff := c.BackoffDuration()
 			elapsed := time.Since(c.LastSeen)
 			c.mu.RUnlock()
-			if elapsed >= backoff {
+			if elapsed >= backoff && c.retryAllowed(time.Now()) {
 				ready = append(ready, c)
 			}
 		}

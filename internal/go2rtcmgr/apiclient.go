@@ -31,6 +31,13 @@ type StreamInfo struct {
 
 // ProducerInfo describes a stream producer (source).
 type ProducerInfo struct {
+	Receivers []struct {
+		ID      uint64 `json:"id"`
+		Packets uint64 `json:"packets"`
+		Codec   struct {
+			Type string `json:"codec_type"`
+		} `json:"codec"`
+	} `json:"receivers,omitempty"`
 	URL    string        `json:"url,omitempty"`
 	Medias []interface{} `json:"medias,omitempty"`
 }
