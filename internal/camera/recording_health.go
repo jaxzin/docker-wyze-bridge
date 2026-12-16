@@ -1,8 +1,9 @@
 package camera
 
 import (
-	"github.com/IDisposable/docker-wyze-bridge/internal/go2rtcmgr"
 	"time"
+
+	"github.com/IDisposable/docker-wyze-bridge/internal/go2rtcmgr"
 )
 
 // These site streams have continuous recorder demand even when a stalled
@@ -20,6 +21,7 @@ type videoWatch struct {
 	id, packets       uint64
 	seen, moved, next time.Time
 	delay             time.Duration
+	waiting           bool
 }
 
 func (v *videoWatch) deferRetry(now time.Time) {
@@ -28,6 +30,7 @@ func (v *videoWatch) deferRetry(now time.Time) {
 }
 
 func (v *videoWatch) observe(now time.Time, id, packets uint64) bool {
+	v.waiting = false
 	// A new receiver, counter reset or missed poll starts a new observation.
 	if id == 0 || packets == 0 || id != v.id || packets < v.packets || now.Sub(v.seen) > 45*time.Second {
 		v.id, v.packets, v.seen, v.moved = id, packets, now, now
@@ -39,6 +42,26 @@ func (v *videoWatch) observe(now time.Time, id, packets uint64) bool {
 		v.next, v.delay = time.Time{}, 0
 		return false
 	}
+	if now.Sub(v.moved) < 90*time.Second || now.Before(v.next) {
+		return false
+	}
+	v.deferRetry(now)
+	return true
+}
+
+// A configured pull source can remain a URL with no receiver indefinitely.
+// Count from registration only on the first timely poll. After a blind spot
+// require a fresh observation window. A retry PUT must not restart the timer.
+func (v *videoWatch) waitingForVideo(now, registered time.Time) bool {
+	if !v.waiting || now.Sub(v.seen) > 45*time.Second {
+		v.moved = now
+		if v.seen.IsZero() && !registered.After(now) && now.Sub(registered) <= 45*time.Second {
+			v.moved = registered
+		}
+		v.id, v.packets = 0, 0
+		v.waiting = true
+	}
+	v.seen = now
 	if now.Sub(v.moved) < 90*time.Second || now.Before(v.next) {
 		return false
 	}
@@ -66,12 +89,17 @@ func (c *Camera) videoStalled(now time.Time, info *go2rtcmgr.StreamInfo) bool {
 		return false
 	}
 	var id, packets uint64
+	configured := false
 	if info != nil && len(info.Producers) == 1 {
+		configured = info.Producers[0].URL != ""
+		videoCount := 0
 		for _, r := range info.Producers[0].Receivers {
 			if r.Codec.Type != "video" {
 				continue
 			}
-			if id != 0 {
+			videoCount++
+			if videoCount > 1 {
+				configured = false
 				id, packets = 0, 0
 				break
 			}
@@ -80,5 +108,11 @@ func (c *Camera) videoStalled(now time.Time, info *go2rtcmgr.StreamInfo) bool {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.State == StateStreaming && c.video.observe(now, id, packets)
+	if c.State != StateStreaming {
+		return false
+	}
+	if packets == 0 && (configured || id != 0) {
+		return c.video.waitingForVideo(now, c.ConnectedAt)
+	}
+	return c.video.observe(now, id, packets)
 }

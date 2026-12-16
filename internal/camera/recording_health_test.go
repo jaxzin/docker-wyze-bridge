@@ -113,3 +113,71 @@ func TestVideoObservation(t *testing.T) {
 		v.deferRetry(v.next)
 	}
 }
+
+func TestFirstVideoRecovery(t *testing.T) {
+	var mu sync.Mutex
+	var changes []string
+	var south string
+	const configured = `{"producers":[{"url":"webrtc:registered"}]}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if r.Method == "GET" {
+			if south == "unavailable" {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			fmt.Fprintf(w, `{"south_sky_cam":%s,"north_sky_cam":%s,"idle":%s,"west_sky_cam":{"producers":[{}]},"zenith_sky_cam":{"producers":[{},{}]}}`, south, configured, configured)
+			return
+		}
+		changes = append(changes, r.Method+" "+r.URL.Query().Get("name"))
+	}))
+	defer srv.Close()
+	mgr, _ := newTestManager(t)
+	mgr.SetGo2RTCAPI(go2rtcmgr.NewAPIClient(srv.URL, zerolog.Nop()))
+	start := time.Unix(5000, 0)
+	for _, name := range []string{"south_sky_cam", "north_sky_cam", "idle", "west_sky_cam", "zenith_sky_cam"} {
+		c := NewCamera(wyzeapi.CameraInfo{Name: name}, "hd", true, false)
+		c.SetState(StateStreaming)
+		c.ConnectedAt = start
+		mgr.cameras[name] = c
+	}
+	tick := func(sec int, stream string, want int) {
+		t.Helper()
+		mu.Lock()
+		south = stream
+		mu.Unlock()
+		mgr.healthCheckAt(context.Background(), start.Add(time.Duration(sec)*time.Second))
+		mu.Lock()
+		defer mu.Unlock()
+		var expected []string
+		for range want {
+			expected = append(expected, "DELETE south_sky_cam", "PUT south_sky_cam")
+		}
+		if !reflect.DeepEqual(changes, expected) {
+			t.Fatalf("at %d: got %v, want %v", sec, changes, expected)
+		}
+	}
+	tick(30, configured, 0)
+	tick(60, configured, 0)
+	tick(90, configured, 1)
+	tick(120, configured, 1)
+	tick(150, configured, 2)
+	for sec := 180; sec < 270; sec += 30 {
+		tick(sec, configured, 2)
+	}
+	tick(270, configured, 3)
+	for sec := 300; sec <= 390; sec += 30 {
+		tick(sec, fmt.Sprintf(`{"producers":[{"receivers":[{"id":2,"codec":{"codec_type":"video"},"packets":%d}]}]}`, sec), 3)
+	}
+	tick(420, configured, 3)
+	tick(450, configured, 3)
+	tick(480, "unavailable", 3)
+	tick(510, configured, 3)
+	tick(540, "null", 3)
+	tick(570, configured, 3)
+	tick(600, `{"producers":[{"url":"webrtc:registered","receivers":[{"id":1,"codec":{"codec_type":"audio"},"packets":5}]}]}`, 3)
+	const zero = `{"producers":[{"receivers":[{"id":8,"codec":{"codec_type":"video"},"packets":0}]}]}`
+	tick(630, zero, 3)
+	tick(660, zero, 4)
+}
