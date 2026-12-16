@@ -227,17 +227,21 @@ func main() {
 	var wg sync.WaitGroup
 	stopCh := make(chan struct{})
 
-	for i, camID := range cameraIDs {
+	started := make(map[string]bool)
+	launch := func(camID string) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			runCamera(client, reg, camID, *rtspHost, *rtspPort, *dumpDir, *ffmpegLogLevel, *deadmanTimeout, stopCh)
+		}()
+	}
+	for i, camID := range missingCameras(started, cameraIDs) {
 		if i > 0 {
 			log.Printf("[main] Staggering camera start (%s)...", cameraStagger)
 			time.Sleep(cameraStagger)
 		}
 
-		wg.Add(1)
-		go func(cameraID string) {
-			defer wg.Done()
-			runCamera(client, reg, cameraID, *rtspHost, *rtspPort, *dumpDir, *ffmpegLogLevel, *deadmanTimeout, stopCh)
-		}(camID)
+		launch(camID)
 	}
 
 	// Token refresh loop
@@ -259,9 +263,26 @@ func main() {
 		}
 	}()
 
-	// Wait for signal
-	sig := <-sigCh
-	log.Printf("[main] Received signal %v, shutting down...", sig)
+	// This is a loopback read of the bridge registry, not a new camera session.
+	// runCamera already retries disconnects. Only launch previously unseen IDs.
+	scan := time.NewTicker(30 * time.Second)
+	defer scan.Stop()
+watch:
+	for {
+		select {
+		case <-sigCh:
+			break watch
+		case <-scan.C:
+			ids, err := client.GetCameraList()
+			if err != nil {
+				continue
+			}
+			for _, id := range missingCameras(started, ids) {
+				preRegister(reg, client.GetDeviceInfo, id, preRegisterTries, time.Second)
+				launch(id)
+			}
+		}
+	}
 	ctlSrv.stop()            // in-flight control requests reply session-lost/shutdown
 	controlBroker.shutdown() // then the control session closes (bounded)
 	close(stopCh)
@@ -562,4 +583,16 @@ func saveCache(tc *tokenCache) {
 		return
 	}
 	log.Printf("[cache] Saved token cache to %s", path)
+}
+
+// Called only by the owner of the helper wait group.
+func missingCameras(started map[string]bool, ids []string) []string {
+	var missing []string
+	for _, id := range ids {
+		if id != "" && !started[id] {
+			missing = append(missing, id)
+			started[id] = true
+		}
+	}
+	return missing
 }

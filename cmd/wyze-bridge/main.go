@@ -354,29 +354,30 @@ type gwellProxyHandle struct {
 	done   chan struct{}
 }
 
+func waitForGwell(ctx context.Context, manager *camera.Manager, interval time.Duration) bool {
+	tick := time.NewTicker(interval)
+	defer tick.Stop()
+	for ctx.Err() == nil {
+		for _, cam := range manager.Cameras() {
+			info := cam.GetInfo()
+			if info.IsGwell() && !info.IsWebRTCStreamer() {
+				return true
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-tick.C:
+		}
+	}
+	return false
+}
+
 func startGwellProxyIfEnabled(ctx context.Context, cfg *config.Config, camMgr *camera.Manager) *gwellProxyHandle {
 	if !cfg.GwellEnabled {
 		log.Info().Msg("GWELL_ENABLED=false; GW_ cameras will be skipped")
 		return nil
 	}
-	// Only spawn if there's at least one OG-style Gwell camera (IsGwell
-	// and LAN-reachable). WebRTC-streamer cameras go to go2rtc's native
-	// #format=wyze handler — gwell-proxy would just poll the shim and
-	// log "0 Gwell cameras, retrying in 30s" forever.
-	hasOG := false
-	for _, cam := range camMgr.Cameras() {
-		info := cam.GetInfo()
-		if info.IsGwell() && !info.IsWebRTCStreamer() {
-			hasOG = true
-			break
-		}
-	}
-	if !hasOG {
-		log.Info().Msg("GWELL_ENABLED=true but no OG-style Gwell cameras discovered; skipping gwell-proxy")
-		return nil
-	}
-
-	log.Info().Msg("GWELL_ENABLED=true; spawning gwell-proxy")
 	proxyCtx, proxyCancel := context.WithCancel(ctx)
 	handle := &gwellProxyHandle{
 		cancel: proxyCancel,
@@ -385,7 +386,11 @@ func startGwellProxyIfEnabled(ctx context.Context, cfg *config.Config, camMgr *c
 	gwellLog := log.With().Str("c", "gwell-proxy").Logger()
 	go func() {
 		defer close(handle.done)
-		spawnGwellProxy(proxyCtx, cfg, gwellLog)
+		// A failed or partial initial discovery must not permanently disable
+		// the helper. One goroutine owns its full supervisor lifetime.
+		if waitForGwell(proxyCtx, camMgr, 5*time.Second) {
+			spawnGwellProxy(proxyCtx, cfg, gwellLog)
+		}
 	}()
 	return handle
 }
@@ -728,6 +733,10 @@ func setupGo2RTC(ctx context.Context, cfg *config.Config, camMgr *camera.Manager
 	if cfg.Go2RTCExtraYAML != "" {
 		configBuilder.AppendRawYAML(cfg.Go2RTCExtraYAML)
 		log.Info().Msg("GO2RTC_EXTRA_YAML appended to go2rtc config")
+	}
+
+	if cfg.GwellEnabled {
+		reserveDuoSlots(configBuilder)
 	}
 
 	// Pre-register Gwell P2P cameras as empty publish-only slots so
