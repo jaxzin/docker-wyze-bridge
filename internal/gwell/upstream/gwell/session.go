@@ -140,7 +140,7 @@ type Session struct {
 	// MTP transport
 	linkID           uint32
 	mtpRC5Ctx        *RC5Key
-	pc               *net.UDPConn
+	pc               sessionUDP
 	lanMTPAddrs      []*net.UDPAddr
 	relayAddrs       []RelayAddr
 	discoveredRelays sync.Map
@@ -157,8 +157,10 @@ type Session struct {
 	streamPkts      int
 	streamDataBytes int
 	lastDataFrom    string
-	bestLanAddr     *net.UDPAddr // best LAN address for KCP output (camera's actual IP:port)
-	meterRound      uint32       // per-session meter probe round counter
+	routeMu         sync.RWMutex
+	route           mtpRoute
+	sawLAN          bool   // receive loop only
+	meterRound      uint32 // per-session meter probe round counter
 
 	// Diagnostics
 	rawUDPPkts    int64     // total raw UDP packets received during streaming
@@ -269,9 +271,7 @@ func (s *Session) isClosed() bool {
 }
 
 func (s *Session) nextSqnum() uint32 {
-	v := s.sqnum
-	s.sqnum++
-	return v
+	return atomic.AddUint32(&s.sqnum, 1) - 1
 }
 
 // Run executes the full P2P session lifecycle. Blocks until session ends or error.
@@ -808,7 +808,7 @@ func (s *Session) startRelayActivation(tcpRelayChan chan net.Conn) {
 				if round == 2 {
 					subType = 2
 				}
-				ssFrame := BuildSessionSocket(token, s.routingSessionID, s.sqnum,
+				ssFrame := BuildSessionSocket(token, s.routingSessionID, atomic.LoadUint32(&s.sqnum),
 					s.linkID, s.targetDev.TID, subType, nil, s.pwdKey)
 				s.pc.WriteToUDP(ssFrame, s.serverUDPAddr)
 				time.Sleep(400 * time.Millisecond)
@@ -823,7 +823,8 @@ func (s *Session) startRelayActivation(tcpRelayChan chan net.Conn) {
 		var sessionSocketAddrs []*net.UDPAddr
 		// Add camera addresses
 		if s.cfg.CameraLanIP != "" {
-			for _, addr := range s.lanMTPAddrs {
+			_, candidates := s.routeSnapshot()
+			for _, addr := range candidates {
 				sessionSocketAddrs = append(sessionSocketAddrs, addr)
 			}
 		}
@@ -846,7 +847,7 @@ func (s *Session) startRelayActivation(tcpRelayChan chan net.Conn) {
 			if round == 2 {
 				subType = 2
 			}
-			ssFrame := BuildSessionSocket(token, s.routingSessionID, s.sqnum,
+			ssFrame := BuildSessionSocket(token, s.routingSessionID, atomic.LoadUint32(&s.sqnum),
 				s.linkID, s.targetDev.TID, subType, relayPortList, s.pwdKey)
 			for _, addr := range sessionSocketAddrs {
 				s.pc.WriteToUDP(ssFrame, addr)
@@ -1110,6 +1111,8 @@ func (s *Session) addLanMTPAddr(addr *net.UDPAddr) {
 	if !isCameraLanIP(addr.IP) {
 		return
 	}
+	s.routeMu.Lock()
+	defer s.routeMu.Unlock()
 	for _, a := range s.lanMTPAddrs {
 		if a.IP.Equal(addr.IP) && a.Port == addr.Port {
 			return
@@ -1171,54 +1174,6 @@ func (s *Session) setupTransport(callingRelayIP net.IP, callingRelayPort uint16,
 	}
 }
 
-// sendMTP sends an MTP frame to the camera via the best available path.
-// Like kcpOutputFn, prefers LAN direct and avoids flooding the P2P server.
-func (s *Session) sendMTP(data []byte) {
-	// If we have a confirmed best LAN address, use only that
-	if s.bestLanAddr != nil {
-		s.pc.WriteToUDP(data, s.bestLanAddr)
-		return
-	}
-
-	// Send to all known camera LAN addresses (during initial setup/probing)
-	if len(s.lanMTPAddrs) > 0 {
-		for _, addr := range s.lanMTPAddrs {
-			s.pc.WriteToUDP(data, addr)
-		}
-		return
-	}
-
-	// Fallback: no LAN addresses, use relay paths
-	if s.tcpRelay != nil {
-		tcpData := make([]byte, len(data))
-		copy(tcpData, data)
-		if len(tcpData) > 1 {
-			tcpData[1] &^= 0x10
-		}
-		s.tcpRelay.SetWriteDeadline(time.Now().Add(3 * time.Second))
-		s.tcpRelay.Write(tcpData)
-	}
-
-	if len(data) > 6 && data[0] == 0xC0 {
-		payload := data[6:]
-		urgent := data[1]&0x80 != 0
-		for _, rt := range s.udpRelayTargets {
-			extFrame := BuildExtendedMTPFrame(payload, s.targetDev.TID, urgent)
-			s.pc.WriteToUDP(extFrame, rt.Addr)
-		}
-	}
-
-	// PASSTHROUGH path: wrap MTP frame in a GUTES PASSTHROUGH_DATA (0xB9)
-	// and send to P2P server. The server forwards it to the camera via the
-	// routing session. This is critical for relay-only cameras where TCP
-	// relay may be unavailable or dead.
-	if len(data) > 6 && data[0] == 0xC0 && s.serverUDPAddr != nil && s.cfg.Token != nil && s.certResult != nil {
-		ptFrame := BuildPassthroughData(s.cfg.Token, s.routingSessionID, s.nextSqnum(),
-			s.targetDev.TID, s.linkID, data, s.certResult.SessionKey, s.pwdKey)
-		s.pc.WriteToUDP(ptFrame, s.serverUDPAddr)
-	}
-}
-
 // streamLoop sets up KCP sessions and streams H.264 video.
 func (s *Session) streamLoop() error {
 	token := s.cfg.Token
@@ -1245,41 +1200,9 @@ func (s *Session) streamLoop() error {
 	s.convCtrl = s.linkID | 0x80000000
 	log.Printf("%s KCP: data=0x%08X ctrl=0x%08X", s.prefix, s.convData, s.convCtrl)
 
-	// KCP output function — SDK sends to ONE destination based on channel type.
-	// LAN (type 0x01): send ONLY to camera's LAN address.
-	// Sending to P2P server causes session death after ~3 minutes (server can't
-	// parse raw MTP frames, treats session as misbehaving).
+	// The same session route carries both KCP conversations and renewals.
 	kcpOutputFn := func(data []byte, size int) {
-		payload := data[:size]
-		stdFrame := BuildMTPFrame(payload, false)
-
-		// If we have a confirmed best LAN address (from received data), use only that
-		if s.bestLanAddr != nil {
-			s.pc.WriteToUDP(stdFrame, s.bestLanAddr)
-			return
-		}
-
-		// Otherwise send to all known camera LAN addresses (during initial probing)
-		if len(s.lanMTPAddrs) > 0 {
-			for _, addr := range s.lanMTPAddrs {
-				s.pc.WriteToUDP(stdFrame, addr)
-			}
-			return
-		}
-
-		// Fallback: no LAN addresses available, use relay paths
-		for _, rt := range s.udpRelayTargets {
-			extFrame := BuildExtendedMTPFrame(payload, s.targetDev.TID, false)
-			s.pc.WriteToUDP(extFrame, rt.Addr)
-		}
-		if s.tcpRelay != nil {
-			tcpData := make([]byte, len(stdFrame))
-			copy(tcpData, stdFrame)
-			if len(tcpData) > 1 {
-				tcpData[1] &^= 0x10
-			}
-			s.tcpRelay.Write(tcpData)
-		}
+		s.sendMTP(BuildMTPFrame(data[:size], false))
 	}
 
 	s.dataKCP = NewKCPConn(s.convData, kcpOutputFn)
@@ -1344,17 +1267,6 @@ func (s *Session) streamLoop() error {
 		}
 		lastInitReq = time.Now()
 
-		// Check for late TCP relay
-		if s.tcpRelay == nil {
-			select {
-			case c := <-make(chan net.Conn): // non-blocking check handled below
-				if c != nil {
-					s.tcpRelay = c
-				}
-			default:
-			}
-		}
-
 		ts := uint32(time.Now().UnixMilli() & 0xFFFFFFFF)
 		if kcpSN > 0 {
 			retransmit := BuildKCPPushSegment(s.convCtrl, 0, ts, initreqPayload)
@@ -1385,30 +1297,11 @@ func (s *Session) streamLoop() error {
 				return fmt.Errorf("INITREQ read: %w", readErr)
 			}
 
-			isFromServer := fromAddr.IP.Equal(s.serverUDPAddr.IP) && fromAddr.Port == s.serverUDPAddr.Port
-
+			if n < 6 {
+				continue
+			}
 			if buf[0] == 0xC0 {
-				if !isFromServer {
-					mtpFlags := buf[1]
-					if (mtpFlags>>5)&3 != 0 {
-						addrKey := fromAddr.String()
-						newAddr := &net.UDPAddr{IP: append(net.IP(nil), fromAddr.IP...), Port: fromAddr.Port}
-						s.discoveredRelays.LoadOrStore(addrKey, newAddr)
-					} else {
-						s.addLanMTPAddr(fromAddr)
-						// Lock best LAN addr during INITREQ phase too
-						if isCameraLanIP(fromAddr.IP) && s.bestLanAddr == nil {
-							s.stage("first_lan")
-							s.bestLanAddr = &net.UDPAddr{IP: append(net.IP(nil), fromAddr.IP...), Port: fromAddr.Port}
-							log.Printf("%s locked bestLanAddr: %s", s.prefix, s.bestLanAddr)
-						}
-					}
-				}
-
-				var extractedKey []byte
-				avCmd := ParseMTPForAVSTREAMCTL(buf, n, s.convCtrl, s.convData, &extractedKey)
-				FeedMTPToKCP(buf, n, s.dataKCP, s.ctrlKCP, s.convData, s.convCtrl)
-
+				avCmd := s.acceptMTP(buf[:n], s.udpRoute(buf[:n], fromAddr))
 				if avCmd == 2 {
 					acceptReceived = true
 					log.Printf("%s ACCEPT received!", s.prefix)
@@ -1443,9 +1336,7 @@ func (s *Session) streamLoop() error {
 						if int(52+ptPayloadLen) <= n && ptPayloadLen > 0 {
 							ptPayload := decrypted[52 : 52+ptPayloadLen]
 							if ptPayload[0] == 0xC0 && ptPayloadLen >= 6 {
-								var extractedKey []byte
-								avCmd := ParseMTPForAVSTREAMCTL(ptPayload, int(ptPayloadLen), s.convCtrl, s.convData, &extractedKey)
-								FeedMTPToKCP(ptPayload, int(ptPayloadLen), s.dataKCP, s.ctrlKCP, s.convData, s.convCtrl)
+								avCmd := s.acceptMTP(ptPayload, mtpRoute{kind: routePass})
 								if avCmd == 2 {
 									acceptReceived = true
 									log.Printf("%s ACCEPT received (via PASSTHROUGH)!", s.prefix)
@@ -1469,9 +1360,7 @@ func (s *Session) streamLoop() error {
 						break
 					}
 					if len(frame) >= 6 && frame[0] == 0xC0 {
-						var extractedKey []byte
-						avCmd := ParseMTPForAVSTREAMCTL(frame, len(frame), s.convCtrl, s.convData, &extractedKey)
-						FeedMTPToKCP(frame, len(frame), s.dataKCP, s.ctrlKCP, s.convData, s.convCtrl)
+						avCmd := s.acceptMTP(frame, mtpRoute{kind: routeTCP})
 						if avCmd == 2 {
 							acceptReceived = true
 							log.Printf("%s ACCEPT received (via TCP relay)!", s.prefix)
@@ -1631,7 +1520,7 @@ func (s *Session) streamLoop() error {
 				meterAge = fmt.Sprintf("%.1fs ago", time.Since(s.lastMeterRecv).Seconds())
 			}
 			log.Printf("%s  meter: sent=%d recvREQ=%d recvACK=%d lastRecv=%s | bestLAN: %v",
-				s.prefix, s.meterRound, s.meterReqCount, s.meterAckCount, meterAge, s.bestLanAddr)
+				s.prefix, s.meterRound, s.meterReqCount, s.meterAckCount, meterAge, s.activeLAN())
 			s.meterReqCount = 0
 			s.meterAckCount = 0
 			lastStatus = time.Now()
@@ -1650,7 +1539,7 @@ func (s *Session) streamLoop() error {
 						break
 					}
 					if len(frame) >= 6 && frame[0] == 0xC0 {
-						FeedMTPToKCP(frame, len(frame), s.dataKCP, s.ctrlKCP, s.convData, s.convCtrl)
+						s.receiveMTP(frame, mtpRoute{kind: routeTCP})
 						// Track meter frames
 						diagOff := MTPPayloadOffset(frame[1])
 						if len(frame) >= diagOff+4 && frame[diagOff] == 0x00 {
@@ -1682,30 +1571,12 @@ func (s *Session) streamLoop() error {
 			continue
 		}
 		s.rawUDPPkts++
-
-		isFromServer := fromAddr.IP.Equal(s.serverUDPAddr.IP) && fromAddr.Port == s.serverUDPAddr.Port
-
+		if n < 6 {
+			continue
+		}
 		if buf[0] == 0xC0 {
 			s.lastDataFrom = fromAddr.String()
-			// Track source addresses and update best LAN addr
-			if !isFromServer && fromAddr != nil {
-				mtpFlags := buf[1]
-				if (mtpFlags>>5)&3 != 0 {
-					addrKey := fromAddr.String()
-					newAddr := &net.UDPAddr{IP: append(net.IP(nil), fromAddr.IP...), Port: fromAddr.Port}
-					s.discoveredRelays.LoadOrStore(addrKey, newAddr)
-				} else {
-					s.addLanMTPAddr(fromAddr)
-					// Lock onto the LAN address that's actually sending us data
-					// SDK equivalent: mtpSession+0x5c (best addr from meter probing)
-					if isCameraLanIP(fromAddr.IP) && s.bestLanAddr == nil {
-						s.stage("first_lan")
-						s.bestLanAddr = &net.UDPAddr{IP: append(net.IP(nil), fromAddr.IP...), Port: fromAddr.Port}
-						log.Printf("%s locked bestLanAddr: %s", s.prefix, s.bestLanAddr)
-					}
-				}
-			}
-
+			source := s.udpRoute(buf[:n], fromAddr)
 			// Track incoming meter frames (summarized in 30s status log)
 			{
 				diagOff := MTPPayloadOffset(buf[1])
@@ -1722,11 +1593,11 @@ func (s *Session) streamLoop() error {
 			}
 
 			// Feed MTP to KCP
-			sessCmd := FeedMTPToKCP(buf, n, s.dataKCP, s.ctrlKCP, s.convData, s.convCtrl)
+			sessCmd := s.receiveMTP(buf[:n], source)
 
 			if fromAddr != nil {
 				s.directACKs(buf[:n], func(ack []byte) {
-					pc.WriteToUDP(BuildMTPFrame(ack, false), fromAddr)
+					s.sendRoute(source, BuildMTPFrame(ack, false))
 				})
 			}
 
@@ -1762,8 +1633,7 @@ func (s *Session) streamLoop() error {
 						if int(52+ptPayloadLen) <= n && ptPayloadLen > 0 {
 							ptPayload := decrypted[52 : 52+ptPayloadLen]
 							if ptPayload[0] == 0xC0 && ptPayloadLen >= 6 {
-								copy(buf[:ptPayloadLen], ptPayload)
-								FeedMTPToKCP(buf, int(ptPayloadLen), s.dataKCP, s.ctrlKCP, s.convData, s.convCtrl)
+								s.receiveMTP(ptPayload, mtpRoute{kind: routePass})
 							}
 						}
 					}
@@ -1786,7 +1656,7 @@ func (s *Session) streamLoop() error {
 	log.Printf("%s  CTRL-KCP: rcvNxt=%d rcvQ=%d rcvBuf=%d sndUna=%d sndNxt=%d waitSnd=%d rmtWnd=%d cwnd=%d rexmit=%d dropOld=%d dropAhead=%d",
 		s.prefix, cs.RcvNxt, cs.RcvQueueLen, cs.RcvBufLen, cs.SndUna, cs.SndNxt, cs.SndBufLen+cs.SndQueueLen, cs.RmtWnd, cs.CWnd, cs.Retransmits, cs.SNDropOld, cs.SNDropAhead)
 	log.Printf("%s  meter: sent=%d lastRecv=%s | bestLAN: %v | lastDataFrom: %s",
-		s.prefix, s.meterRound, meterAge, s.bestLanAddr, s.lastDataFrom)
+		s.prefix, s.meterRound, meterAge, s.activeLAN(), s.lastDataFrom)
 	return nil
 }
 

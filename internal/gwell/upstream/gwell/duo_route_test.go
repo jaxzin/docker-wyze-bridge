@@ -1,0 +1,214 @@
+package gwell
+
+import (
+	"encoding/binary"
+	"io"
+	"net"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+)
+
+type simWire struct {
+	start             time.Time
+	calls             int
+	mode              string
+	cam, probe, relay *net.UDPAddr
+	s                 *Session
+	mu                sync.Mutex
+	routes            map[string]int
+	ack               []byte
+	first             time.Duration
+}
+
+func (w *simWire) Close() error                     { return nil }
+func (w *simWire) SetWriteDeadline(time.Time) error { return nil }
+func (w *simWire) SetReadDeadline(time.Time) error  { return nil }
+func (w *simWire) WriteToUDP(frame []byte, dst *net.UDPAddr) (int, error) {
+	if len(frame) < 6 || frame[0] != 0xc0 {
+		return len(frame), nil
+	}
+	off := MTPPayloadOffset(frame[1])
+	h := frame[off:]
+	for len(h) >= 24 {
+		n := int(binary.LittleEndian.Uint32(h[20:]))
+		if n > len(h)-24 {
+			break
+		}
+		if h[4] == 81 && binary.LittleEndian.Uint32(h) == (w.s.linkID|0x80000000) && n >= 12 && h[24] == 3 && binary.LittleEndian.Uint32(h[32:]) == 1 && binary.LittleEndian.Uint32(h[12:]) > 0 {
+			route := "other"
+			switch dst.Port {
+			case w.cam.Port:
+				if off == 6 {
+					route = "media"
+				}
+			case w.probe.Port:
+				route = "probe"
+			case w.relay.Port:
+				if off == 14 {
+					route = "relay"
+				}
+			}
+			w.mu.Lock()
+			if w.first == 0 {
+				w.first = time.Since(w.start)
+			}
+			w.routes[route]++
+			if w.mode == "relay-ack" && route == "relay" {
+				ack := make([]byte, IKCP_OVERHEAD)
+				sn := binary.LittleEndian.Uint32(h[12:])
+				encodeSeg(ack, &kcpSeg{conv: w.s.convCtrl, cmd: IKCP_CMD_ACK, ts: binary.LittleEndian.Uint32(h[8:]), sn: sn, una: sn + 1, wnd: 128})
+				w.ack = BuildExtendedMTPFrame(ack, 2, false)
+			}
+			w.mu.Unlock()
+		}
+		h = h[24+n:]
+	}
+	return len(frame), nil
+}
+func (w *simWire) ReadFromUDP(buf []byte) (int, *net.UDPAddr, error) {
+	w.calls++
+	id := w.s.linkID
+	meter := BuildMTPFrame(BuildMeterAckFromRequest(BuildMeterProbe(id, 1, 2, 1)), true)
+	if w.mode == "probe-before-accept" && w.calls == 1 {
+		return copy(buf, meter), w.probe, nil
+	}
+	offset := 0
+	if w.mode == "probe-before-accept" {
+		offset = 1
+	}
+	i := w.calls - offset
+	var data []byte
+	if i == 1 {
+		w.start = time.Now()
+		accept := make([]byte, 76)
+		accept[0] = 3
+		accept[8] = 2
+		data = BuildKCPPushSegment(id|0x80000000, 0, 1, accept)
+	} else if i == 2 || i == 4 {
+		data = BuildKCPPushSegment(id, uint32(i/2-1), 2, []byte{1, 2, 3, 4})
+	} else if i == 3 && w.mode != "relay-only" && w.mode != "relay-with-pins" {
+		time.Sleep(1900 * time.Millisecond)
+		return copy(buf, meter), w.probe, nil
+	} else {
+		time.Sleep(10 * time.Millisecond)
+		w.mu.Lock()
+		ack := w.ack
+		w.ack = nil
+		w.mu.Unlock()
+		if ack != nil {
+			return copy(buf, ack), w.relay, nil
+		}
+		if time.Since(w.start) > 16*time.Second {
+			w.s.Close()
+		}
+		return 0, nil, io.EOF
+	}
+	if w.mode == "relay-ack" || w.mode == "relay-first" || w.mode == "relay-no-candidates" || w.mode == "relay-only" || w.mode == "relay-with-pins" {
+		return copy(buf, BuildExtendedMTPFrame(data, 2, false)), w.relay, nil
+	}
+	return copy(buf, BuildMTPFrame(data, false)), w.cam, nil
+}
+
+// Use the actual handshake, renewal and retransmission timers on a virtual clock.
+func TestDuoRoute(t *testing.T) {
+
+	for _, mode := range []string{"relay-ack", "direct-first", "probe-before-accept", "relay-first", "relay-no-candidates", "relay-only", "relay-with-pins"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				w := &simWire{mode: mode, routes: map[string]int{},
+					cam:   &net.UDPAddr{IP: net.IPv4(192, 168, 44, 22), Port: 1001},
+					probe: &net.UDPAddr{IP: net.IPv4(192, 168, 44, 22), Port: 1002},
+					relay: &net.UDPAddr{IP: net.IPv4(192, 0, 2, 2), Port: 1003}}
+				s := NewSession(SessionConfig{Token: &AccessToken{}})
+				w.s = s
+				s.pc = w
+				s.linkID = 23
+				s.pwdKey = NewRC5Key(make([]byte, 32))
+				s.mtpRC5Ctx = NewRC5Key(make([]byte, 32))
+				s.certResult = &CertifyResult{SessionKey: NewRC5Key(make([]byte, 32))}
+				s.serverUDPAddr = &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 1004}
+				if mode != "relay-no-candidates" && mode != "relay-only" {
+					s.lanMTPAddrs = []*net.UDPAddr{w.cam, w.probe}
+				}
+				s.udpRelayTargets = []UDPRelayTarget{{Addr: w.relay}}
+				if s.streamLoop() != nil {
+					t.Fatal("unexpected termination")
+				}
+				w.mu.Lock()
+				defer w.mu.Unlock()
+				t.Logf("route-case=%s data_accepted=%d first_renew_ms=%d via_media=%d via_probe=%d via_relay=%d", mode, s.streamPkts, w.first.Milliseconds(), w.routes["media"], w.routes["probe"], w.routes["relay"])
+				want := "relay"
+				if mode == "direct-first" || mode == "probe-before-accept" {
+					want = "media"
+				}
+				if len(w.routes) != 1 || w.routes[want] < 1 {
+					t.Error("wrong path")
+				}
+				if mode == "relay-ack" && (s.ctrlKCP.Stats().SndUna < 2 || w.routes[want] != 1) {
+					t.Error("renewal not acknowledged")
+				}
+				if w.first < 15*time.Second || s.streamPkts != 2 {
+					t.Fatal("incomplete observation")
+				}
+			})
+		})
+	}
+}
+
+func TestDuoRouteProgress(t *testing.T) {
+	s := NewSession(SessionConfig{})
+	s.convData = 123
+	s.convCtrl = s.convData | 0x80000000
+	discard := func([]byte, int) {}
+	s.dataKCP = NewKCPConn(s.convData, discard)
+	s.ctrlKCP = NewKCPConn(s.convCtrl, discard)
+	relay := mtpRoute{kind: routeTCP}
+	lan := mtpRoute{kind: routeLAN, peer: (&net.UDPAddr{IP: net.IPv4(10, 0, 0, 1), Port: 1234}).AddrPort()}
+	check := func(want mtpRoute) {
+		t.Helper()
+		if got, _ := s.routeSnapshot(); got != want {
+			t.Fatalf("route %v, want %v", got, want)
+		}
+	}
+	push := func(conv, sn uint32, data []byte) []byte {
+		return BuildMTPFrame(BuildKCPPushSegment(conv, sn, 1, data), false)
+	}
+	accept := make([]byte, 76)
+	accept[0] = 3
+	accept[8] = 2
+	s.acceptMTP(push(999, 0, accept), lan)
+	check(mtpRoute{})
+	s.acceptMTP(push(s.convCtrl, 0, accept), relay)
+	check(relay)
+	s.receiveMTP(push(s.convData, 0, []byte{1}), lan)
+	check(lan)
+	for _, b := range [][]byte{push(s.convData, 0, []byte{1}), push(s.convData, 2, []byte{1}), push(999, 1, []byte{1}), push(s.convCtrl, 1, accept), {0xc0}} {
+		s.receiveMTP(b, relay)
+		check(lan)
+	}
+	s.receiveMTP(push(s.convData, 1, []byte{1}), mtpRoute{kind: routePass})
+	check(mtpRoute{kind: routePass})
+}
+
+func TestDuoRouteConcurrent(t *testing.T) {
+	s := NewSession(SessionConfig{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for i := 1; i <= 100; i++ {
+			addr := &net.UDPAddr{IP: net.IPv4(10, 0, 0, 1), Port: i}
+			s.addLanMTPAddr(addr)
+			s.selectRoute(mtpRoute{routeLAN, addr.AddrPort()})
+		}
+	})
+	wg.Go(func() {
+		for range 500 {
+			r, addrs := s.routeSnapshot()
+			if r.kind == routeLAN && (len(addrs) == 0 || int(r.peer.Port()) > len(addrs)) {
+				t.Error("inconsistent snapshot")
+			}
+		}
+	})
+	wg.Wait()
+}
