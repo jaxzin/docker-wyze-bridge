@@ -14,6 +14,31 @@ type sessionUDP interface {
 	Close() error
 }
 
+func portStage(ip net.IP, advertised uint16, bound int) string {
+	if ip.To4() == nil || advertised == 0 {
+		return "port_unadvertised"
+	}
+	if int(advertised) == bound {
+		return "port_retained"
+	}
+	return "port_changed"
+}
+
+func acceptStage(kind routeKind) string {
+	switch kind {
+	case routeLAN:
+		return "accept_lan"
+	case routeUDP:
+		return "accept_udp_relay"
+	case routeTCP:
+		return "accept_tcp_relay"
+	case routePass:
+		return "accept_passthrough"
+	default:
+		return "accept_unknown"
+	}
+}
+
 type routeKind byte
 
 const (
@@ -81,6 +106,7 @@ func (s *Session) acceptMTP(frame []byte, r mtpRoute) uint32 {
 	cmd := ParseMTPForAVSTREAMCTL(frame, len(frame), s.convCtrl, s.convData, nil)
 	if cmd == 2 {
 		s.selectRoute(r)
+		s.stage(acceptStage(r.kind))
 	}
 	FeedMTPToKCP(frame, len(frame), s.dataKCP, s.ctrlKCP, s.convData, s.convCtrl)
 	return cmd

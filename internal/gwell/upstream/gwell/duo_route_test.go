@@ -4,6 +4,8 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -123,6 +125,12 @@ func TestDuoRoute(t *testing.T) {
 					relay: &net.UDPAddr{IP: net.IPv4(192, 0, 2, 2), Port: 1003}}
 				s := NewSession(SessionConfig{Token: &AccessToken{}})
 				w.s = s
+				var events []string
+				s.cfg.OnStage = func(stage string) {
+					if strings.HasPrefix(stage, "accept_") || strings.HasPrefix(stage, "renewal_") {
+						events = append(events, stage)
+					}
+				}
 				s.pc = w
 				s.linkID = 23
 				s.pwdKey = NewRC5Key(make([]byte, 32))
@@ -142,6 +150,16 @@ func TestDuoRoute(t *testing.T) {
 				want := "relay"
 				if mode == "direct-first" || mode == "probe-before-accept" {
 					want = "media"
+				}
+				expected := []string{"accept_udp_relay", "renewal_queued", "renewal_unconfirmed"}
+				if want == "media" {
+					expected[0] = "accept_lan"
+				}
+				if mode == "relay-ack" {
+					expected[2] = "renewal_ack"
+				}
+				if !slices.Equal(events, expected) {
+					t.Errorf("events %v, want %v", events, expected)
 				}
 				if len(w.routes) != 1 || w.routes[want] < 1 {
 					t.Error("wrong path")
@@ -211,4 +229,15 @@ func TestDuoRouteConcurrent(t *testing.T) {
 		}
 	})
 	wg.Wait()
+}
+
+func TestDuoStartupStages(t *testing.T) {
+	ip := net.IPv4(192, 0, 2, 1)
+	if portStage(nil, 1, 1) != "port_unadvertised" || portStage(ip, 0, 1) != "port_unadvertised" ||
+		portStage(ip, 1, 1) != "port_retained" || portStage(ip, 1, 2) != "port_changed" {
+		t.Error("incorrect port classification")
+	}
+	if acceptStage(routeTCP) != "accept_tcp_relay" || acceptStage(routePass) != "accept_passthrough" || acceptStage(routePending) != "accept_unknown" {
+		t.Error("incorrect accept classification")
+	}
 }

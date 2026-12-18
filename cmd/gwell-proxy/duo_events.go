@@ -38,7 +38,10 @@ func newDuoEvents(out io.Writer, name string, start time.Time) duoEvents {
 
 func (d duoEvents) event(stage string) {
 	switch stage {
-	case "waiting", "connect", "certified", "subscribed", "transport", "accepted", "first_lan", "first_video", "session_error", "publisher_error", "no_video", "video_stalled", "retry":
+	case "waiting", "connect", "certified", "subscribed", "transport", "accepted", "first_lan", "first_video", "session_error", "publisher_error", "no_video", "video_stalled", "retry",
+		"port_retained", "port_changed", "port_unadvertised",
+		"accept_lan", "accept_udp_relay", "accept_tcp_relay", "accept_passthrough", "accept_unknown",
+		"renewal_queued", "renewal_ack", "renewal_unconfirmed":
 		fmt.Fprintf(d.out, "duo camera=%s stage=%s elapsed_ms=%d\n", d.camera, stage, time.Since(d.start).Milliseconds())
 	}
 }

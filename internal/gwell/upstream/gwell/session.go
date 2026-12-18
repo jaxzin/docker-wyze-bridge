@@ -708,6 +708,7 @@ func (s *Session) calling() error {
 		}
 	}
 	s.pc = pc
+	s.stage(portStage(ourLanIP, ourLanPort, pc.LocalAddr().(*net.UDPAddr).Port))
 
 	s.serverUDPAddr, _ = net.ResolveUDPAddr("udp", s.serverAddr)
 
@@ -1434,7 +1435,25 @@ func (s *Session) streamLoop() error {
 	lastMeterProbe := time.Now()
 	lastStreamRenew := time.Now()
 
+	// The handshake already advanced sndUna. Track the first single-segment
+	// renewal separately. A KCP ACK confirms delivery only, not video progress.
+	var firstSN uint32
+	var queued, confirmed bool
+	observeRenewal := func() {
+		if queued && !confirmed && itimediff(s.ctrlKCP.Stats().SndUna, firstSN) > 0 {
+			confirmed = true
+			s.stage("renewal_ack")
+		}
+	}
+	defer func() {
+		observeRenewal()
+		if queued && !confirmed {
+			s.stage("renewal_unconfirmed")
+		}
+	}()
+
 	for !s.isClosed() {
+		observeRenewal()
 		// AVSTREAM session renewal every 15 seconds.
 		// The Wyze doorbell firmware (battery-design lineage) has a ~20-25s
 		// live-view session window. Without periodic INITREQ renewals on the
@@ -1444,8 +1463,15 @@ func (s *Session) streamLoop() error {
 		// the camera a viewer is still active and resets its session timer.
 		if time.Since(lastStreamRenew) > 15*time.Second {
 			renewPayload := BuildAVStreamCtlINITREQ(streamID, 1, 1, 0, avKey)
-			s.ctrlKCP.Send(renewPayload)
+			if !queued {
+				firstSN = s.ctrlKCP.SndNxt()
+			}
+			rc := s.ctrlKCP.Send(renewPayload)
 			s.ctrlKCP.Flush()
+			if !queued && rc == 0 {
+				queued = true
+				s.stage("renewal_queued")
+			}
 			log.Printf("%s sent INITREQ renewal (stream keepalive)", s.prefix)
 			lastStreamRenew = time.Now()
 		}

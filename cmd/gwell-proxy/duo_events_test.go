@@ -27,3 +27,18 @@ func TestDuoEventsAndTimeout(t *testing.T) {
 		t.Fatal("silent after first video")
 	}
 }
+
+func TestDuoStartupEvents(t *testing.T) {
+	var out bytes.Buffer
+	d := newDuoEvents(&out, "north_sky_cam", time.Now())
+	for _, stage := range []string{"port_retained", "port_changed", "port_unadvertised",
+		"accept_lan", "accept_udp_relay", "accept_tcp_relay", "accept_passthrough", "accept_unknown",
+		"renewal_queued", "renewal_ack", "renewal_unconfirmed"} {
+		out.Reset()
+		d.event(stage)
+		d.event(stage + " extra")
+		if !strings.HasPrefix(out.String(), "duo camera=north stage="+stage+" elapsed_ms=") || strings.Count(out.String(), "\n") != 1 {
+			t.Errorf("unexpected output for %s", stage)
+		}
+	}
+}
