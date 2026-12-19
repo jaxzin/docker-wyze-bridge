@@ -1569,7 +1569,7 @@ func (s *Session) streamLoop() error {
 								s.lastMeterRecv = time.Now()
 							}
 						}
-						s.drainKCPRecv()
+						s.drainKCPRecv(&trace)
 					}
 				default:
 					keepDraining = false
@@ -1581,7 +1581,7 @@ func (s *Session) streamLoop() error {
 		n, fromAddr, readErr := pc.ReadFromUDP(buf)
 		if readErr != nil {
 			// Check KCP receive queues even on timeout
-			s.drainKCPRecv()
+			s.drainKCPRecv(&trace)
 			continue
 		}
 		s.rawUDPPkts++
@@ -1608,7 +1608,9 @@ func (s *Session) streamLoop() error {
 
 			// Feed MTP to KCP
 			sessCmd := s.receiveMTP(buf[:n], source)
-			if sessCmd == 0x10002 {
+			if sessCmd == 0x10001 {
+				trace.meterRequest(source)
+			} else if sessCmd == 0x10002 {
 				trace.meterAck(source)
 			}
 
@@ -1633,7 +1635,7 @@ func (s *Session) streamLoop() error {
 			}
 
 			// Drain KCP receive queues
-			s.drainKCPRecv()
+			s.drainKCPRecv(&trace)
 		} else {
 			decrypted, _ := TryDecrypt(buf, n, result.SessionKey, s.pwdKey)
 			if decrypted != nil {
@@ -1679,18 +1681,20 @@ func (s *Session) streamLoop() error {
 }
 
 // drainKCPRecv processes all available data from KCP receive queues.
-func (s *Session) drainKCPRecv() {
+func (s *Session) drainKCPRecv(trace *renewalTrace) {
 	for {
 		data := s.dataKCP.Recv()
 		if data == nil {
 			break
 		}
 		s.streamPkts++
+		trace.dataMessage()
 		s.streamDataBytes += len(data)
 		if len(data) > 0 {
 			h264 := DecryptMTPPayload(data, s.mtpRC5Ctx, "DATA")
 			if h264 != nil && s.cfg.H264Writer != nil {
-				s.cfg.H264Writer.Write(h264)
+				n, err := s.cfg.H264Writer.Write(h264)
+				trace.videoWrite(n, err)
 			}
 		}
 	}
@@ -1707,6 +1711,7 @@ func (s *Session) drainKCPRecv() {
 			// Parse AVSTREAMCTL messages (type=0x03)
 			if len(data) >= 12 && data[0] == 0x03 {
 				avAction := binary.LittleEndian.Uint32(data[8:12])
+				trace.control(avAction)
 				avActionName := fmt.Sprintf("0x%X", avAction)
 				switch avAction {
 				case 1:

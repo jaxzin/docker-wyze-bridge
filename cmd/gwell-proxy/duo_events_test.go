@@ -41,7 +41,16 @@ func TestDuoStartupEvents(t *testing.T) {
 		"relay_registration_error", "relay_first_written", "relay_third_written",
 		"relay_check_after_second", "meter_reply_error", "meter_extended_reply_extended",
 		"meter_extended_reply_plain", "meter_plain_reply", "meter_ack_relay",
-		"meter_ack_lan", "meter_ack_after_second", "init_retried"} {
+		"meter_ack_lan", "meter_ack_after_second", "init_retried",
+		"data_after_first_renewal", "video_after_first_renewal", "request_after_first_renewal",
+		"relay_second_written", "relay_second_error", "relay_second_missing",
+		"round_two_lan", "round_two_other", "control_accept",
+		"control_reject", "control_stop", "control_close",
+		"control_initreq", "control_start", "control_other",
+		"meter_after_first_renewal", "meter_after_round_two", "request_after_round_two",
+		"data_after_round_two", "video_after_round_two", "video_write_error",
+		"cutoff_check", "data_after_cutoff", "video_after_cutoff",
+		"meter_after_cutoff"} {
 		out.Reset()
 		d.event(stage)
 		d.event(stage + " extra")

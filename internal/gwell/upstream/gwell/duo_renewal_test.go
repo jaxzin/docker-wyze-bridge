@@ -1,10 +1,14 @@
 package gwell
 
 import (
+	"encoding/binary"
+	"io"
 	"net"
 	"net/netip"
 	"slices"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 func TestDuoCumulativeProgress(t *testing.T) {
@@ -75,8 +79,97 @@ func TestDuoRegistrationAndMeter(t *testing.T) {
 			tr.meterAck(mtpRoute{routeLAN, r.peer})
 			tr.meterAck(r)
 		}
-		if !slices.Equal(got, []string{tc.match, tc.port, "meter_ack_relay"}) {
+		want := []string{tc.match, tc.port, "meter_ack_relay"}
+		if tc.match == "relay_target_missing" {
+			want = append(want, "relay_second_missing")
+		}
+		want = append(want, "meter_after_round_two")
+		if !slices.Equal(got, want) {
 			t.Errorf("stages %v", got)
 		}
+	}
+}
+
+func TestCutoffControlFrames(t *testing.T) {
+	for action, label := range map[uint32]string{1: "control_initreq", 2: "control_accept", 3: "control_reject", 4: "control_stop", 5: "control_close", 6: "control_start", 255: "control_other"} {
+		s := new(Session)
+		s.ctrlKCP = NewKCPConn(1, func([]byte, int) {})
+		s.dataKCP = NewKCPConn(2, func([]byte, int) {})
+		var got []string
+		s.cfg.OnStage = func(name string) { got = append(got, name) }
+		tr := renewalTrace{session: s}
+		msg := make([]byte, 76)
+		msg[0] = 3
+		binary.LittleEndian.PutUint16(msg[2:], 76)
+		binary.LittleEndian.PutUint32(msg[8:], action)
+		for sn := uint32(0); sn < 4; sn++ {
+			if sn == 1 {
+				tr.attempts = 1
+			}
+			if sn == 3 {
+				tr.attempts = 2
+			}
+			if s.ctrlKCP.Input(BuildKCPPushSegment(1, sn, 1, msg)) != 0 {
+				t.Fatal("input")
+			}
+			s.drainKCPRecv(&tr)
+			if sn == 0 && len(got) > 0 {
+				t.Fatal("initial control reported as renewal")
+			}
+		}
+		if !slices.Equal(got, []string{label}) {
+			t.Errorf("action %d: %v", action, got)
+		}
+	}
+}
+
+func TestCutoffProgress(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := new(Session)
+		var got []string
+		s.cfg.OnStage = func(name string) { got = append(got, name) }
+		r := mtpRoute{routeUDP, netip.MustParseAddrPort("192.0.2.2:1010")}
+		s.selectRoute(r)
+		targets := []UDPRelayTarget{{Addr: net.UDPAddrFromAddrPort(r.peer)}}
+		tr := renewalTrace{session: s, attempts: 1, registrationRound: 1}
+		tr.meterAck(r)
+		tr.registration(r, targets)
+		tr.registered(nil)
+		tr.meterAck(mtpRoute{routeLAN, r.peer})
+		tr.meterRequest(mtpRoute{routeLAN, r.peer})
+		tr.videoWrite(0, nil)
+		if !slices.Equal(got, []string{"meter_ack_relay", "meter_after_first_renewal", "relay_target_match", "relay_port_listed", "relay_second_written"}) {
+			t.Fatalf("false evidence %v", got)
+		}
+		got = nil
+		for range 2 {
+			tr.meterAck(r)
+			tr.meterRequest(r)
+			tr.dataMessage()
+			tr.videoWrite(1, nil)
+		}
+		time.Sleep(3 * time.Second)
+		tr.observe(false)
+		tr.observe(false)
+		tr.dataMessage()
+		tr.meterAck(r)
+		tr.videoWrite(0, io.ErrClosedPipe)
+		tr.videoWrite(1, nil)
+		want := []string{"meter_after_round_two", "request_after_first_renewal", "request_after_round_two", "data_after_first_renewal", "data_after_round_two", "video_after_first_renewal", "video_after_round_two", "cutoff_check", "data_after_cutoff", "meter_after_cutoff", "video_write_error", "video_after_cutoff"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %v want %v", got, want)
+		}
+	})
+}
+
+func TestCutoffLocalFailure(t *testing.T) {
+	s := new(Session)
+	var stages []string
+	s.cfg.OnStage = func(name string) { stages = append(stages, name) }
+	tr := renewalTrace{session: s, registrationRound: 2}
+	tr.registered(io.ErrClosedPipe)
+	tr.registered(io.ErrClosedPipe)
+	if !slices.Equal(stages, []string{"relay_second_error", "relay_registration_error"}) {
+		t.Fatal(stages)
 	}
 }

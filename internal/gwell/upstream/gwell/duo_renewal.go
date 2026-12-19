@@ -1,5 +1,7 @@
 package gwell
 
+import "time"
+
 // Only the session loop writes this trace. Never log an endpoint, wire
 // identifier or payload. Each label appears at most once per session.
 type renewalTrace struct {
@@ -7,6 +9,8 @@ type renewalTrace struct {
 	seen              map[string]bool
 	attempts          int
 	registrationRound int
+	secondRound       time.Time
+	pastCutoff        bool
 	samples           [2]renewalSample
 	dataBefore        uint32
 	dataAdvanced      bool
@@ -51,6 +55,12 @@ func (t *renewalTrace) sent(rc int) {
 }
 
 func (t *renewalTrace) observe(final bool) {
+	// One checkpoint on the existing session loop. No extra timers or I/O
+	// on the network. The event time records when the loop actually ran.
+	if !final && t.inRoundTwo() && !t.pastCutoff && time.Since(t.secondRound) >= 3*time.Second {
+		t.pastCutoff = true
+		t.once("cutoff_check")
+	}
 	if t.attempts == 0 {
 		return
 	}
@@ -93,6 +103,16 @@ func sameEndpoint(active mtpRoute, rt UDPRelayTarget) bool {
 // four ports. These are two distinct checks and neither proves delivery.
 func (t *renewalTrace) registration(active mtpRoute, targets []UDPRelayTarget) {
 	t.registrationRound++
+	if t.registrationRound == 2 {
+		t.secondRound = time.Now()
+		switch active.kind {
+		case routeLAN:
+			t.once("round_two_lan")
+		case routeUDP: // The matching write below reports the outcome.
+		default:
+			t.once("round_two_other")
+		}
+	}
 	if active.kind != routeUDP {
 		return
 	}
@@ -108,6 +128,9 @@ func (t *renewalTrace) registration(active mtpRoute, targets []UDPRelayTarget) {
 		t.once("relay_target_match")
 	} else {
 		t.once("relay_target_missing")
+		if t.registrationRound == 2 {
+			t.once("relay_second_missing")
+		}
 	}
 	if listed {
 		t.once("relay_port_listed")
@@ -122,12 +145,17 @@ func (t *renewalTrace) registration(active mtpRoute, targets []UDPRelayTarget) {
 // A successful local UDP write does not establish remote receipt.
 func (t *renewalTrace) registered(err error) {
 	if err != nil {
+		if t.registrationRound == 2 {
+			t.once("relay_second_error")
+		}
 		t.once("relay_registration_error")
 		return
 	}
 	switch t.registrationRound {
 	case 1:
 		t.once("relay_first_written")
+	case 2:
+		t.once("relay_second_written")
 	case 3:
 		t.once("relay_third_written")
 	}
@@ -159,7 +187,90 @@ func (t *renewalTrace) meterAck(from mtpRoute) {
 	} else {
 		t.once("meter_ack_lan")
 	}
+	if t.attempts == 1 {
+		t.once("meter_after_first_renewal")
+	}
+	if t.inRoundTwo() {
+		t.once("meter_after_round_two")
+		if t.pastCutoff {
+			t.once("meter_after_cutoff")
+		}
+	}
 	if t.attempts >= 2 {
 		t.once("meter_ack_after_second")
+	}
+}
+
+// Registration runs every 10 s. Round two normally starts near 20 s,
+// between the two 15 s renewals. End these observations at renewal two.
+func (t *renewalTrace) inRoundTwo() bool {
+	return t.registrationRound == 2 && t.attempts < 2
+}
+
+func (t *renewalTrace) meterRequest(from mtpRoute) {
+	if t.attempts != 1 || from.kind == routePending {
+		return
+	}
+	if active, _ := t.session.routeSnapshot(); active == from {
+		t.once("request_after_first_renewal")
+		if t.inRoundTwo() {
+			t.once("request_after_round_two")
+		}
+	}
+}
+
+// Count ordered KCP messages independently from writes to the publisher.
+func (t *renewalTrace) dataMessage() {
+	if t.attempts == 1 {
+		t.once("data_after_first_renewal")
+	}
+	if !t.inRoundTwo() {
+		return
+	}
+	t.once("data_after_round_two")
+	if t.pastCutoff {
+		t.once("data_after_cutoff")
+	}
+}
+
+func (t *renewalTrace) videoWrite(n int, err error) {
+	if t.attempts != 1 {
+		return
+	}
+	if err != nil {
+		t.once("video_write_error")
+	}
+	if n > 0 {
+		t.once("video_after_first_renewal")
+		if !t.inRoundTwo() {
+			return
+		}
+		t.once("video_after_round_two")
+		if t.pastCutoff {
+			t.once("video_after_cutoff")
+		}
+	}
+}
+
+// Exclude the initial ACCEPT. Only fixed labels leave the helper.
+func (t *renewalTrace) control(action uint32) {
+	if t.attempts != 1 {
+		return
+	}
+	switch action {
+	case 1:
+		t.once("control_initreq")
+	case 2:
+		t.once("control_accept")
+	case 3:
+		t.once("control_reject")
+	case 4:
+		t.once("control_stop")
+	case 5:
+		t.once("control_close")
+	case 6:
+		t.once("control_start")
+	default:
+		t.once("control_other")
 	}
 }

@@ -164,7 +164,7 @@ func TestDuoRoute(t *testing.T) {
 				}
 				if mode == "relay-ack" {
 					expected[2] = "renewal_ack"
-					for _, wantStage := range []string{"meter_extended_reply_plain", "relay_target_match", "relay_port_listed", "peer_first_ordered", "second_renewal_queued", "second_renewal_ack", "peer_second_ordered", "relay_check_after_second", "relay_first_written", "relay_third_written"} {
+					for _, wantStage := range []string{"meter_extended_reply_plain", "relay_target_match", "relay_port_listed", "peer_first_ordered", "second_renewal_queued", "second_renewal_ack", "peer_second_ordered", "relay_check_after_second", "relay_first_written", "relay_second_written", "relay_third_written", "cutoff_check"} {
 						if !slices.Contains(stages, wantStage) {
 							t.Errorf("missing %s from %v", wantStage, stages)
 						}
