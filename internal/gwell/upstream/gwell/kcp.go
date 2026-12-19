@@ -54,8 +54,9 @@ type KCPConn struct {
 	mu   sync.Mutex
 
 	// Send state
-	sndUna uint32
-	sndNxt uint32
+	sndUna  uint32
+	peerUna uint32 // Highest valid cumulative acknowledgment observed on the wire.
+	sndNxt  uint32
 
 	// Receive state
 	rcvNxt uint32
@@ -248,6 +249,11 @@ func (kcp *KCPConn) Input(data []byte) int {
 		}
 
 		kcp.rmtWnd = uint32(wnd)
+		// SndUna can also advance on a selective ACK. Keep the peer's
+		// ordered receive position separate, solely for diagnostics.
+		if itimediff(una, kcp.peerUna) > 0 && itimediff(una, kcp.sndNxt) <= 0 {
+			kcp.peerUna = una
+		}
 
 		// Process UNA — remove all segments from sndBuf with sn < una
 		kcp.parseUna(una)

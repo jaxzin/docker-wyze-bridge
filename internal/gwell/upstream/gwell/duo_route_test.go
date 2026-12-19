@@ -90,6 +90,8 @@ func (w *simWire) ReadFromUDP(buf []byte) (int, *net.UDPAddr, error) {
 		data = BuildKCPPushSegment(id|0x80000000, 0, 1, accept)
 	} else if i == 2 || i == 4 {
 		data = BuildKCPPushSegment(id, uint32(i/2-1), 2, []byte{1, 2, 3, 4})
+	} else if i == 3 && w.mode == "relay-ack" {
+		return copy(buf, BuildExtendedMTPFrame(BuildMeterProbe(id, 1, 2, 1), 2, true)), w.relay, nil
 	} else if i == 3 && w.mode != "relay-only" && w.mode != "relay-with-pins" {
 		time.Sleep(1900 * time.Millisecond)
 		return copy(buf, meter), w.probe, nil
@@ -102,7 +104,11 @@ func (w *simWire) ReadFromUDP(buf []byte) (int, *net.UDPAddr, error) {
 		if ack != nil {
 			return copy(buf, ack), w.relay, nil
 		}
-		if time.Since(w.start) > 16*time.Second {
+		limit := 16 * time.Second
+		if w.mode == "relay-ack" {
+			limit = 32 * time.Second
+		}
+		if time.Since(w.start) > limit {
 			w.s.Close()
 		}
 		return 0, nil, io.EOF
@@ -125,8 +131,9 @@ func TestDuoRoute(t *testing.T) {
 					relay: &net.UDPAddr{IP: net.IPv4(192, 0, 2, 2), Port: 1003}}
 				s := NewSession(SessionConfig{Token: &AccessToken{}})
 				w.s = s
-				var events []string
+				var events, stages []string
 				s.cfg.OnStage = func(stage string) {
+					stages = append(stages, stage)
 					if strings.HasPrefix(stage, "accept_") || strings.HasPrefix(stage, "renewal_") {
 						events = append(events, stage)
 					}
@@ -157,6 +164,14 @@ func TestDuoRoute(t *testing.T) {
 				}
 				if mode == "relay-ack" {
 					expected[2] = "renewal_ack"
+					for _, wantStage := range []string{"meter_extended_reply_plain", "relay_target_match", "relay_port_listed", "peer_first_ordered", "second_renewal_queued", "second_renewal_ack", "peer_second_ordered", "relay_check_after_second", "relay_first_written", "relay_third_written"} {
+						if !slices.Contains(stages, wantStage) {
+							t.Errorf("missing %s from %v", wantStage, stages)
+						}
+					}
+					if slices.Contains(stages, "data_after_second") {
+						t.Error("ACK reported as data")
+					}
 				}
 				if !slices.Equal(events, expected) {
 					t.Errorf("events %v, want %v", events, expected)
@@ -164,7 +179,7 @@ func TestDuoRoute(t *testing.T) {
 				if len(w.routes) != 1 || w.routes[want] < 1 {
 					t.Error("wrong path")
 				}
-				if mode == "relay-ack" && (s.ctrlKCP.Stats().SndUna < 2 || w.routes[want] != 1) {
+				if mode == "relay-ack" && (s.ctrlKCP.Stats().SndUna < 3 || w.routes[want] != 2) {
 					t.Error("renewal not acknowledged")
 				}
 				if w.first < 15*time.Second || s.streamPkts != 2 {

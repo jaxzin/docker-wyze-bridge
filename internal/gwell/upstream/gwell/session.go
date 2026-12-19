@@ -1254,6 +1254,7 @@ func (s *Session) streamLoop() error {
 	binary.LittleEndian.PutUint32(avKey[0:4], 2)
 	initreqPayload := BuildAVStreamCtlINITREQ(streamID, 1, 1, 0, avKey)
 
+	trace := renewalTrace{session: s}
 	kcpSN := uint32(0)
 	acceptReceived := false
 	initDeadline := time.Now().Add(60 * time.Second)
@@ -1314,7 +1315,8 @@ func (s *Session) streamLoop() error {
 					resp := BuildMeterAckFromRequest(buf[payOff:minInt(n, payOff+68)])
 					respFrame := BuildMTPFrame(resp, true)
 					if fromAddr != nil {
-						pc.WriteToUDP(respFrame, fromAddr)
+						_, writeErr := pc.WriteToUDP(respFrame, fromAddr)
+						trace.reply(buf[1], respFrame[1], writeErr)
 					}
 					for _, addr := range s.lanMTPAddrs {
 						pc.WriteToUDP(respFrame, addr)
@@ -1391,6 +1393,9 @@ func (s *Session) streamLoop() error {
 	}
 
 	s.stage("accepted")
+	if kcpSN > 1 {
+		s.stage("init_retried")
+	}
 	// The INITREQ retry loop sent KCP segments manually (bypassing ctrlKCP),
 	// so ctrlKCP's sndNxt is still 0 while the camera has already received
 	// sn 0..kcpSN-1. Without this sync, ctrlKCP.Send() would reuse sn=0
@@ -1435,25 +1440,9 @@ func (s *Session) streamLoop() error {
 	lastMeterProbe := time.Now()
 	lastStreamRenew := time.Now()
 
-	// The handshake already advanced sndUna. Track the first single-segment
-	// renewal separately. A KCP ACK confirms delivery only, not video progress.
-	var firstSN uint32
-	var queued, confirmed bool
-	observeRenewal := func() {
-		if queued && !confirmed && itimediff(s.ctrlKCP.Stats().SndUna, firstSN) > 0 {
-			confirmed = true
-			s.stage("renewal_ack")
-		}
-	}
-	defer func() {
-		observeRenewal()
-		if queued && !confirmed {
-			s.stage("renewal_unconfirmed")
-		}
-	}()
-
+	defer trace.observe(true)
 	for !s.isClosed() {
-		observeRenewal()
+		trace.observe(false)
 		// AVSTREAM session renewal every 15 seconds.
 		// The Wyze doorbell firmware (battery-design lineage) has a ~20-25s
 		// live-view session window. Without periodic INITREQ renewals on the
@@ -1463,15 +1452,9 @@ func (s *Session) streamLoop() error {
 		// the camera a viewer is still active and resets its session timer.
 		if time.Since(lastStreamRenew) > 15*time.Second {
 			renewPayload := BuildAVStreamCtlINITREQ(streamID, 1, 1, 0, avKey)
-			if !queued {
-				firstSN = s.ctrlKCP.SndNxt()
-			}
 			rc := s.ctrlKCP.Send(renewPayload)
 			s.ctrlKCP.Flush()
-			if !queued && rc == 0 {
-				queued = true
-				s.stage("renewal_queued")
-			}
+			trace.sent(rc)
 			log.Printf("%s sent INITREQ renewal (stream keepalive)", s.prefix)
 			lastStreamRenew = time.Now()
 		}
@@ -1510,10 +1493,15 @@ func (s *Session) streamLoop() error {
 			// Relay servers are simple forwarders that only understand MTP
 			// frames — they ignore GUTES (0x7E/0x7F) frames. Without periodic
 			// re-registration the relay tears down after ~20s.
+			active, _ := s.routeSnapshot()
+			trace.registration(active, s.udpRelayTargets)
 			if len(s.udpRelayTargets) > 0 {
 				regFrame := BuildTCPRelayRegister(s.linkID, token.AccessID, s.targetDev.TID)
 				for _, rt := range s.udpRelayTargets {
-					pc.WriteToUDP(regFrame, rt.Addr)
+					_, writeErr := pc.WriteToUDP(regFrame, rt.Addr)
+					if active.kind == routeUDP && sameEndpoint(active, rt) {
+						trace.registered(writeErr)
+					}
 				}
 				// Also tell the P2P server that the relay is still in use
 				var relayPorts []uint16
@@ -1620,6 +1608,9 @@ func (s *Session) streamLoop() error {
 
 			// Feed MTP to KCP
 			sessCmd := s.receiveMTP(buf[:n], source)
+			if sessCmd == 0x10002 {
+				trace.meterAck(source)
+			}
 
 			if fromAddr != nil {
 				s.directACKs(buf[:n], func(ack []byte) {
@@ -1633,7 +1624,8 @@ func (s *Session) streamLoop() error {
 				resp := BuildMeterAckFromRequest(buf[payOff:minInt(n, payOff+68)])
 				respFrame := BuildMTPFrame(resp, true)
 				if fromAddr != nil {
-					pc.WriteToUDP(respFrame, fromAddr)
+					_, writeErr := pc.WriteToUDP(respFrame, fromAddr)
+					trace.reply(buf[1], respFrame[1], writeErr)
 				}
 				for _, addr := range s.lanMTPAddrs {
 					pc.WriteToUDP(respFrame, addr)

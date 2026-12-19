@@ -41,7 +41,15 @@ func (d duoEvents) event(stage string) {
 	case "waiting", "connect", "certified", "subscribed", "transport", "accepted", "first_lan", "first_video", "session_error", "publisher_error", "no_video", "video_stalled", "retry",
 		"port_retained", "port_changed", "port_unadvertised",
 		"accept_lan", "accept_udp_relay", "accept_tcp_relay", "accept_passthrough", "accept_unknown",
-		"renewal_queued", "renewal_ack", "renewal_unconfirmed":
+		"renewal_queued", "renewal_ack", "renewal_unconfirmed",
+		"renewal_failed", "second_renewal_failed", "second_renewal_queued",
+		"data_after_second", "second_renewal_ack", "peer_first_ordered",
+		"peer_second_ordered", "second_renewal_unconfirmed", "relay_target_match",
+		"relay_target_missing", "relay_port_listed", "relay_port_missing",
+		"relay_registration_error", "relay_first_written", "relay_third_written",
+		"relay_check_after_second", "meter_reply_error", "meter_extended_reply_extended",
+		"meter_extended_reply_plain", "meter_plain_reply", "meter_ack_relay",
+		"meter_ack_lan", "meter_ack_after_second", "init_retried":
 		fmt.Fprintf(d.out, "duo camera=%s stage=%s elapsed_ms=%d\n", d.camera, stage, time.Since(d.start).Milliseconds())
 	}
 }
