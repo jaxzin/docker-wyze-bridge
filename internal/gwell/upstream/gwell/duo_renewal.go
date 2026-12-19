@@ -1,6 +1,10 @@
 package gwell
 
-import "time"
+import (
+	"encoding/binary"
+	"net"
+	"time"
+)
 
 // Only the session loop writes this trace. Never log an endpoint, wire
 // identifier or payload. Each label appears at most once per session.
@@ -201,6 +205,61 @@ func (t *renewalTrace) meterAck(from mtpRoute) {
 	}
 }
 
+// Short relay controls have no extended route tag. Match the UDP source
+// directly, without treating a control packet as a media route change.
+// Stage names are bounded, independent of identifiers on the wire.
+func (t *renewalTrace) relayControl(frame []byte, from *net.UDPAddr) {
+	if from == nil || len(frame) < 6 || frame[0] != 0xc0 {
+		return
+	}
+	off := MTPPayloadOffset(frame[1])
+	if len(frame) < off+4 {
+		return
+	}
+	b := frame[off:]
+	size := int(binary.LittleEndian.Uint16(b[2:]))
+	if size < 4 || size > len(b) || b[0] != 0 {
+		return
+	}
+	var name string
+	switch b[1] {
+	case 0x21:
+		name = "relay_21"
+	case 0x24:
+		name = "relay_24"
+	default:
+		return
+	}
+	active, _ := t.session.routeSnapshot()
+	sender := UDPRelayTarget{Addr: from}
+	if active.kind == routeUDP && sameEndpoint(active, sender) {
+		name += "_active"
+	} else {
+		peer := mtpRoute{kind: routeUDP, peer: from.AddrPort()}
+		known := false
+		for _, target := range t.session.udpRelayTargets {
+			if sameEndpoint(peer, target) {
+				known = true
+				break
+			}
+		}
+		if !known {
+			return
+		}
+		name += "_candidate"
+	}
+	switch {
+	case t.attempts >= 2 || t.registrationRound > 2:
+		t.once(name + "_later")
+	case t.inRoundTwo() && t.pastCutoff:
+		t.once(name + "_cutoff")
+	case t.inRoundTwo():
+		t.once(name + "_round_two")
+	default:
+		t.once(name + "_early")
+	}
+}
+
 // Registration runs every 10 s. Round two normally starts near 20 s,
 // between the two 15 s renewals. End these observations at renewal two.
 func (t *renewalTrace) inRoundTwo() bool {
@@ -208,13 +267,21 @@ func (t *renewalTrace) inRoundTwo() bool {
 }
 
 func (t *renewalTrace) meterRequest(from mtpRoute) {
-	if t.attempts != 1 || from.kind == routePending {
+	if t.attempts == 0 || from.kind == routePending {
 		return
 	}
-	if active, _ := t.session.routeSnapshot(); active == from {
-		t.once("request_after_first_renewal")
-		if t.inRoundTwo() {
-			t.once("request_after_round_two")
+	if active, _ := t.session.routeSnapshot(); active != from {
+		return
+	}
+	if t.attempts >= 2 {
+		t.once("request_after_second")
+		return
+	}
+	t.once("request_after_first_renewal")
+	if t.inRoundTwo() {
+		t.once("request_after_round_two")
+		if t.pastCutoff {
+			t.once("request_after_cutoff")
 		}
 	}
 }

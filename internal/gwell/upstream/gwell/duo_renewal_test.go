@@ -173,3 +173,49 @@ func TestCutoffLocalFailure(t *testing.T) {
 		t.Fatal(stages)
 	}
 }
+
+func TestDuoRelayControlPhases(t *testing.T) {
+	s := new(Session)
+	var got []string
+	s.cfg.OnStage = func(name string) { got = append(got, name) }
+	relay := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 1001}
+	other := &net.UDPAddr{IP: relay.IP, Port: 1002}
+	s.udpRelayTargets = []UDPRelayTarget{{Addr: relay}, {Addr: other}}
+	active := mtpRoute{kind: routeUDP, peer: netip.MustParseAddrPort("192.0.2.1:1001")}
+	s.selectRoute(active)
+	tr := renewalTrace{session: s}
+	control := func(cmd byte) []byte {
+		b := make([]byte, 40)
+		b[1], b[2] = cmd, 40
+		return BuildMTPFrame(b, true)
+	}
+	cmd := control(0x21)
+	tr.relayControl(cmd, nil)
+	tr.relayControl(cmd, &net.UDPAddr{IP: other.IP, Port: 1003})
+	tr.relayControl(control(0x25), relay)
+	for j := range len(cmd) {
+		tr.relayControl(cmd[:j], relay)
+	}
+	if len(got) > 0 {
+		t.Fatal("unrelated or incomplete control accepted")
+	}
+	for range 2 {
+		tr.relayControl(cmd, other)
+	}
+	tr.attempts = 1
+	tr.registrationRound = 2
+	tr.relayControl(cmd, relay)
+	tr.pastCutoff = true
+	tr.relayControl(control(0x24), other)
+	tr.meterRequest(active)
+	tr.attempts = 2
+	tr.relayControl(cmd, relay)
+	tr.meterRequest(active)
+	want := []string{"relay_21_candidate_early", "relay_21_active_round_two", "relay_24_candidate_cutoff", "request_after_first_renewal", "request_after_round_two", "request_after_cutoff", "relay_21_active_later", "request_after_second"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("unexpected controls %v", got)
+	}
+	if r, _ := s.routeSnapshot(); r != active {
+		t.Error("diagnostics changed the selected route")
+	}
+}

@@ -1612,6 +1612,8 @@ func (s *Session) streamLoop() error {
 				trace.meterRequest(source)
 			} else if sessCmd == 0x10002 {
 				trace.meterAck(source)
+			} else if sessCmd == 0x10021 || sessCmd == 0x10024 {
+				trace.relayControl(buf[:n], fromAddr)
 			}
 
 			if fromAddr != nil {
@@ -1620,7 +1622,8 @@ func (s *Session) streamLoop() error {
 				})
 			}
 
-			// Handle meter req — camera sent us a meter probe, we respond with ACK
+			// Discovery is over. Reply once to this probe's sender, even
+			// when the selected media route is elsewhere.
 			if sessCmd == 0x10001 {
 				payOff := MTPPayloadOffset(buf[1])
 				resp := BuildMeterAckFromRequest(buf[payOff:minInt(n, payOff+68)])
@@ -1628,9 +1631,6 @@ func (s *Session) streamLoop() error {
 				if fromAddr != nil {
 					_, writeErr := pc.WriteToUDP(respFrame, fromAddr)
 					trace.reply(buf[1], respFrame[1], writeErr)
-				}
-				for _, addr := range s.lanMTPAddrs {
-					pc.WriteToUDP(respFrame, addr)
 				}
 			}
 

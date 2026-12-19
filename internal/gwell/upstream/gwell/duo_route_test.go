@@ -13,6 +13,8 @@ import (
 )
 
 type simWire struct {
+	replies           []*net.UDPAddr
+	controlsSent      bool
 	start             time.Time
 	calls             int
 	mode              string
@@ -33,6 +35,12 @@ func (w *simWire) WriteToUDP(frame []byte, dst *net.UDPAddr) (int, error) {
 	}
 	off := MTPPayloadOffset(frame[1])
 	h := frame[off:]
+	if len(h) == 68 && h[0] == 0 && h[1] == 2 {
+		w.mu.Lock()
+		w.replies = append(w.replies, dst)
+		w.mu.Unlock()
+		return len(frame), nil
+	}
 	for len(h) >= 24 {
 		n := int(binary.LittleEndian.Uint32(h[20:]))
 		if n > len(h)-24 {
@@ -90,6 +98,10 @@ func (w *simWire) ReadFromUDP(buf []byte) (int, *net.UDPAddr, error) {
 		data = BuildKCPPushSegment(id|0x80000000, 0, 1, accept)
 	} else if i == 2 || i == 4 {
 		data = BuildKCPPushSegment(id, uint32(i/2-1), 2, []byte{1, 2, 3, 4})
+	} else if i == 5 && w.mode == "probe-before-accept" {
+		return copy(buf, BuildMTPFrame(BuildMeterProbe(id, 1, 2, 1), true)), w.probe, nil
+	} else if i == 5 && w.mode == "direct-first" {
+		return copy(buf, BuildMTPFrame(BuildMeterProbe(id, 1, 2, 1), true)), w.cam, nil
 	} else if i == 3 && w.mode == "relay-ack" {
 		return copy(buf, BuildExtendedMTPFrame(BuildMeterProbe(id, 1, 2, 1), 2, true)), w.relay, nil
 	} else if i == 3 && w.mode != "relay-only" && w.mode != "relay-with-pins" {
@@ -103,6 +115,12 @@ func (w *simWire) ReadFromUDP(buf []byte) (int, *net.UDPAddr, error) {
 		w.mu.Unlock()
 		if ack != nil {
 			return copy(buf, ack), w.relay, nil
+		}
+		if w.mode == "relay-ack" && !w.controlsSent && time.Since(w.start) > 21*time.Second {
+			w.controlsSent = true
+			control := make([]byte, 40)
+			control[1], control[2] = 0x24, 40
+			return copy(buf, BuildMTPFrame(control, true)), w.relay, nil
 		}
 		limit := 16 * time.Second
 		if w.mode == "relay-ack" {
@@ -171,6 +189,21 @@ func TestDuoRoute(t *testing.T) {
 					}
 					if slices.Contains(stages, "data_after_second") {
 						t.Error("ACK reported as data")
+					}
+				}
+				if mode == "direct-first" || mode == "relay-ack" || mode == "probe-before-accept" {
+					sender := w.cam
+					if mode == "probe-before-accept" {
+						sender = w.probe
+					}
+					if mode == "relay-ack" {
+						sender = w.relay
+						if !slices.Contains(stages, "relay_24_active_round_two") {
+							t.Error("missing short relay control")
+						}
+					}
+					if len(w.replies) != 1 || w.replies[0].AddrPort() != sender.AddrPort() {
+						t.Errorf("expected one reply to the sender, got %d replies", len(w.replies))
 					}
 				}
 				if !slices.Equal(events, expected) {

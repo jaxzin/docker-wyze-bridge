@@ -58,7 +58,16 @@ func (d duoEvents) event(stage string) {
 		"meter_after_first_renewal", "meter_after_round_two", "request_after_round_two",
 		"data_after_round_two", "video_after_round_two", "video_write_error",
 		"cutoff_check", "data_after_cutoff", "video_after_cutoff",
-		"meter_after_cutoff":
+		"meter_after_cutoff",
+		"request_after_cutoff", "request_after_second",
+		"relay_21_active_early", "relay_21_active_round_two",
+		"relay_21_active_cutoff", "relay_21_active_later",
+		"relay_24_active_early", "relay_24_active_round_two",
+		"relay_24_active_cutoff", "relay_24_active_later",
+		"relay_21_candidate_early", "relay_21_candidate_round_two",
+		"relay_21_candidate_cutoff", "relay_21_candidate_later",
+		"relay_24_candidate_early", "relay_24_candidate_round_two",
+		"relay_24_candidate_cutoff", "relay_24_candidate_later":
 		fmt.Fprintf(d.out, "duo camera=%s stage=%s elapsed_ms=%d\n", d.camera, stage, time.Since(d.start).Milliseconds())
 	}
 }
