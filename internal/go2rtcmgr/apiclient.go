@@ -159,7 +159,8 @@ func (c *APIClient) AddStream(ctx context.Context, name, streamURL string) error
 
 // DeleteStream removes a stream from go2rtc.
 func (c *APIClient) DeleteStream(ctx context.Context, name string) error {
-	u := fmt.Sprintf("%s/api/streams?name=%s", c.baseURL, url.QueryEscape(name))
+	// Without src, go2rtc returns the stream listing with 200 even on DELETE.
+	u := fmt.Sprintf("%s/api/streams?src=%s", c.baseURL, url.QueryEscape(name))
 
 	req, err := http.NewRequestWithContext(ctx, "DELETE", u, nil)
 	if err != nil {

@@ -1,0 +1,158 @@
+package main
+
+import (
+	"bytes"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"io"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/IDisposable/docker-wyze-bridge/internal/gwell/upstream/gwell"
+)
+
+// Numeric metadata only. Never retain the encoded data or absolute camera clock in a report.
+type pictureInterval struct {
+	AtMS, DeltaMS       int64
+	Pictures, Keyframes uint32
+}
+type eastEvidence struct {
+	// The single video writer owns these three values.
+	previous       int64
+	pictures, keys uint32
+	failed         atomic.Uint64
+	mu             sync.Mutex
+	recent         [16]pictureInterval
+	used           int
+}
+
+func (e *eastEvidence) picture(key bool) {
+	e.pictures++
+	if key {
+		e.keys++
+	}
+}
+func (e *eastEvidence) clock(payload []byte) {
+	const tag = "gwell-sei: 1.0.1"
+	i := bytes.Index(payload, []byte(tag))
+	if i < 0 {
+		return
+	}
+	start := i + len(tag) + 4
+	if start+8 > len(payload) {
+		return
+	}
+	ms := int64(binary.LittleEndian.Uint64(payload[start:]))
+	if ms <= 0 {
+		return
+	}
+	if e.previous != 0 {
+		x := pictureInterval{time.Now().UnixMilli(), ms - e.previous, e.pictures, e.keys}
+		e.mu.Lock()
+		if e.used == len(e.recent) {
+			copy(e.recent[:], e.recent[1:])
+			e.used--
+		}
+		e.recent[e.used] = x
+		e.used++
+		e.mu.Unlock()
+	}
+	e.previous = ms
+	e.pictures, e.keys = 0, 0
+}
+
+type inputSummary struct {
+	PauseMS, SampleMS   int64
+	Fragmented, Partial int64 // -1 when either endpoint of the counter delta was unavailable
+	FailedWrites        uint64
+	Intervals           []pictureInterval
+}
+type eastVideo struct {
+	observedVideo
+	counts *eastEvidence
+	// Only the existing pause sampler accesses this state.
+	armed                                                         int64
+	ready, baseReady                                              bool
+	fragmented, partial, baseFragments, basePartial, baseFailures uint64
+}
+
+func (v *eastVideo) DuoPause(gap int64, samples []gwell.PauseSample) {
+	v.observedVideo.DuoPause(gap, samples)
+	if len(samples) == 0 || v.armed != 0 {
+		return
+	}
+	v.armed = samples[len(samples)-1].AtMS
+	v.baseReady, v.baseFragments, v.basePartial = v.ready, v.fragmented, v.partial
+	v.baseFailures = v.counts.failed.Load()
+}
+
+func (v *eastVideo) DuoInputSample(now int64, ready bool, fragmented, partial uint64) {
+	v.ready, v.fragmented, v.partial = ready, fragmented, partial
+	if report := v.summary(now); report != nil {
+		inputReports.submit(v.events.out, *report)
+	}
+}
+
+func (v *eastVideo) summary(now int64) *inputSummary {
+	// Allow catch-up bursts before the next eligible 30-second trigger.
+	if v.armed == 0 || now-v.armed < 28000 {
+		return nil
+	}
+	r := &inputSummary{PauseMS: v.armed, SampleMS: now, Fragmented: -1, Partial: -1, FailedWrites: v.counts.failed.Load() - v.baseFailures}
+	if v.baseReady && v.ready && v.fragmented >= v.baseFragments && v.partial >= v.basePartial {
+		r.Fragmented = int64(v.fragmented - v.baseFragments)
+		r.Partial = int64(v.partial - v.basePartial)
+	}
+	e := v.counts
+	r.Intervals = make([]pictureInterval, 0, len(e.recent))
+	e.mu.Lock()
+	for _, x := range e.recent[:e.used] {
+		if x.AtMS >= v.armed-4000 && x.AtMS <= now {
+			r.Intervals = append(r.Intervals, x)
+		}
+	}
+	e.mu.Unlock()
+	v.armed = 0
+	return r
+}
+
+type inputRecord struct {
+	out     io.Writer
+	summary inputSummary
+}
+type inputLog struct {
+	once  sync.Once
+	queue chan inputRecord
+}
+
+var inputReports inputLog
+
+func (l *inputLog) submit(w io.Writer, r inputSummary) {
+	l.once.Do(func() {
+		l.queue = make(chan inputRecord, 1)
+		go func() {
+			var last time.Time
+			for x := range l.queue {
+				last = x.emit(last, time.Now())
+			}
+		}()
+	})
+	select {
+	case l.queue <- inputRecord{w, r}:
+	default:
+	}
+}
+
+func (x inputRecord) emit(last, now time.Time) time.Time {
+	if !last.IsZero() && now.Sub(last) < 30*time.Second {
+		return last
+	}
+	b, err := json.Marshal(x.summary)
+	if err != nil || len(b) > 3072 {
+		return last
+	}
+	fmt.Fprintf(x.out, "duo stage=input_after_pause summary=%s\n", b)
+	return now
+}

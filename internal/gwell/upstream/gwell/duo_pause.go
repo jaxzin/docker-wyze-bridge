@@ -15,6 +15,8 @@ import (
 // Only numeric fields cross the diagnostic boundary. No payloads, peer
 // identifiers, socket names or errors belong in a pause report.
 type PauseSample struct {
+	trackFragments                                              bool
+	fragmented, partial                                         uint64
 	AtMS                                                        int64
 	UDP                                                         uint64
 	Drops                                                       int64 // -1 when this socket is not visible in procfs
@@ -94,6 +96,10 @@ func (k *KCPConn) pauseStats(x *PauseSample) {
 	}
 	defer k.mu.Unlock()
 	x.KCPReady = true
+	if x.trackFragments {
+		k.trackFragments = true
+		x.fragmented, x.partial = k.fragmented, k.partial
+	}
 	x.Next, x.PeerUNA = k.rcvNxt, k.peerUna
 	x.Buffered, x.Ordered = uint32(len(k.rcvBuf)), uint32(len(k.rcvQueue))
 	x.Old, x.Ahead, x.ACKs = k.snDropOld, k.snDropAhead, k.directDataACKs
@@ -179,6 +185,9 @@ func (p *pauseWatch) run(stop <-chan struct{}, pc sessionUDP, k *KCPConn, sink p
 	defer ticker.Stop()
 	inode := socketInode(pc)
 	var h pauseHistory
+	input, track := sink.(interface {
+		DuoInputSample(int64, bool, uint64, uint64)
+	})
 	for {
 		select {
 		case <-stop:
@@ -190,7 +199,11 @@ func (p *pauseWatch) run(stop <-chan struct{}, pc sessionUDP, k *KCPConn, sink p
 			if !ok {
 				continue
 			}
+			x.trackFragments = track
 			k.pauseStats(&x)
+			if track {
+				input.DuoInputSample(x.AtMS, x.KCPReady, x.fragmented, x.partial)
+			}
 			x.Drops = socketDrops(inode)
 			h.observe(now, x, gap, sink)
 		}

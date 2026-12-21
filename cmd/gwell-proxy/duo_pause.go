@@ -33,7 +33,12 @@ func (d duoEvents) observe(w io.Writer) io.Writer {
 	if d.out == io.Discard || (d.camera != "north" && d.camera != "east") {
 		return w
 	}
-	return observedVideo{w, d}
+	v := observedVideo{w, d}
+	if t, ok := w.(*writeTracker); ok && d.camera == "east" && t.cleaner != nil {
+		t.cleaner.evidence = &eastEvidence{}
+		return &eastVideo{observedVideo: v, counts: t.cleaner.evidence}
+	}
+	return v
 }
 func (v observedVideo) DuoPause(gap int64, samples []gwell.PauseSample) {
 	sitePauses.submit(pauseRecord{v.events, gap, samples})

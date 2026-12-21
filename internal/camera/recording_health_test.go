@@ -27,7 +27,11 @@ func TestRecordingHealth(t *testing.T) {
 			fmt.Fprint(w, sample)
 			return
 		}
-		changes = append(changes, r.Method+" "+r.URL.Query().Get("name"))
+		field := "name"
+		if r.Method == "DELETE" {
+			field = "src"
+		}
+		changes = append(changes, r.Method+" "+r.URL.Query().Get(field))
 		if r.Method == "PUT" && failPut {
 			w.WriteHeader(503)
 		}
@@ -130,7 +134,11 @@ func TestFirstVideoRecovery(t *testing.T) {
 			fmt.Fprintf(w, `{"south_sky_cam":%s,"north_sky_cam":%s,"idle":%s,"west_sky_cam":{"producers":[{}]},"zenith_sky_cam":{"producers":[{},{}]}}`, south, configured, configured)
 			return
 		}
-		changes = append(changes, r.Method+" "+r.URL.Query().Get("name"))
+		field := "name"
+		if r.Method == "DELETE" {
+			field = "src"
+		}
+		changes = append(changes, r.Method+" "+r.URL.Query().Get(field))
 	}))
 	defer srv.Close()
 	mgr, _ := newTestManager(t)

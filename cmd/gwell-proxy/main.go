@@ -143,6 +143,9 @@ func (w *writeTracker) publish(p []byte) (int, error) {
 	if n != len(p) && err == nil {
 		err = io.ErrShortWrite
 	}
+	if err != nil && w.cleaner != nil && w.cleaner.evidence != nil {
+		w.cleaner.evidence.failed.Add(1)
+	}
 	if n > 0 {
 		if w.lastWrite.Swap(time.Now().UnixNano()) == 0 && w.onFirst != nil {
 			w.onFirst()

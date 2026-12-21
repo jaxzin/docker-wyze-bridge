@@ -123,13 +123,16 @@ func TestAPIClient_AddStream(t *testing.T) {
 func TestAPIClient_DeleteStream(t *testing.T) {
 	var gotMethod string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if q := r.URL.Query(); q.Get("src") != "test & cam" || q.Has("name") {
+			t.Error("DELETE must select the stream using src")
+		}
 		gotMethod = r.Method
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer server.Close()
 
 	c := NewAPIClient(server.URL, zerolog.Nop())
-	err := c.DeleteStream(context.Background(), "test_cam")
+	err := c.DeleteStream(context.Background(), "test & cam")
 	if err != nil {
 		t.Fatalf("DeleteStream: %v", err)
 	}

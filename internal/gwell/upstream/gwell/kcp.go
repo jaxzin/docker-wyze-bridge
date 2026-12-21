@@ -16,17 +16,17 @@ const (
 	IKCP_CMD_WASK = 83
 	IKCP_CMD_WINS = 84
 
-	IKCP_OVERHEAD  = 24
-	IKCP_MTU_DEF   = 1400
-	IKCP_WND_SND   = 32
-	IKCP_WND_RCV   = 128
-	IKCP_INTERVAL  = 10 // ms — aggressive for video streaming
-	IKCP_RTO_DEF   = 200
-	IKCP_RTO_MIN   = 100
-	IKCP_RTO_MAX   = 60000
-	IKCP_ASK_SEND  = 1
-	IKCP_ASK_TELL  = 2
-	IKCP_DEADLINK  = 20
+	IKCP_OVERHEAD    = 24
+	IKCP_MTU_DEF     = 1400
+	IKCP_WND_SND     = 32
+	IKCP_WND_RCV     = 128
+	IKCP_INTERVAL    = 10 // ms — aggressive for video streaming
+	IKCP_RTO_DEF     = 200
+	IKCP_RTO_MIN     = 100
+	IKCP_RTO_MAX     = 60000
+	IKCP_ASK_SEND    = 1
+	IKCP_ASK_TELL    = 2
+	IKCP_DEADLINK    = 20
 	IKCP_THRESH_INIT = 2
 	IKCP_PROBE_INIT  = 7000
 	IKCP_PROBE_LIMIT = 120000
@@ -53,7 +53,9 @@ type KCPConn struct {
 	conv uint32
 	mu   sync.Mutex
 
-	directDataACKs uint32 // Count of immediate ACKs generated, not delivery confirmation.
+	trackFragments      bool
+	fragmented, partial uint64
+	directDataACKs      uint32 // Count of immediate ACKs generated, not delivery confirmation.
 
 	// Send state
 	sndUna  uint32
@@ -79,13 +81,13 @@ type KCPConn struct {
 	updated  bool
 
 	// RTT
-	rxSrtt  int32
+	rxSrtt   int32
 	rxRttval int32
-	rxRto   int32
+	rxRto    int32
 	rxMinRto int32
 
 	// Congestion
-	cwnd    uint32
+	cwnd     uint32
 	ssthresh uint32
 
 	// Buffers
@@ -106,9 +108,9 @@ type KCPConn struct {
 	deadLink uint32
 
 	// NoDelay config
-	nodelay  int32
+	nodelay    int32
 	fastResend int32
-	nocwnd   int32
+	nocwnd     int32
 
 	// Output callback — sends raw KCP data (one or more segments) to the network
 	Output func(data []byte, size int)
@@ -117,29 +119,29 @@ type KCPConn struct {
 	buffer []byte
 
 	// Diagnostics
-	retransmits  uint32 // total retransmit count
-	snDropOld    uint32 // segments dropped: SN < rcvNxt
-	snDropAhead  uint32 // segments dropped: SN >= rcvNxt + rcvWnd
-	lastDropSN   uint32 // last dropped SN (for diagnostics)
-	LogPrefix    string
+	retransmits uint32 // total retransmit count
+	snDropOld   uint32 // segments dropped: SN < rcvNxt
+	snDropAhead uint32 // segments dropped: SN >= rcvNxt + rcvWnd
+	lastDropSN  uint32 // last dropped SN (for diagnostics)
+	LogPrefix   string
 }
 
 // NewKCPConn creates a new KCP connection with the given conv ID and output callback.
 func NewKCPConn(conv uint32, output func(data []byte, size int)) *KCPConn {
 	kcp := &KCPConn{
-		conv:      conv,
-		sndWnd:    IKCP_WND_SND,
-		rcvWnd:    IKCP_WND_RCV,
-		rmtWnd:    IKCP_WND_RCV,
-		mtu:       IKCP_MTU_DEF,
-		mss:       IKCP_MTU_DEF - IKCP_OVERHEAD,
-		interval:  IKCP_INTERVAL,
-		rxRto:     IKCP_RTO_DEF,
-		rxMinRto:  IKCP_RTO_MIN,
-		ssthresh:  IKCP_THRESH_INIT,
-		deadLink:  IKCP_DEADLINK,
-		Output:    output,
-		buffer:    make([]byte, (IKCP_MTU_DEF+IKCP_OVERHEAD)*3),
+		conv:     conv,
+		sndWnd:   IKCP_WND_SND,
+		rcvWnd:   IKCP_WND_RCV,
+		rmtWnd:   IKCP_WND_RCV,
+		mtu:      IKCP_MTU_DEF,
+		mss:      IKCP_MTU_DEF - IKCP_OVERHEAD,
+		interval: IKCP_INTERVAL,
+		rxRto:    IKCP_RTO_DEF,
+		rxMinRto: IKCP_RTO_MIN,
+		ssthresh: IKCP_THRESH_INIT,
+		deadLink: IKCP_DEADLINK,
+		Output:   output,
+		buffer:   make([]byte, (IKCP_MTU_DEF+IKCP_OVERHEAD)*3),
 	}
 	return kcp
 }
@@ -435,6 +437,13 @@ func (kcp *KCPConn) Recv() []byte {
 			break
 		}
 	}
+	// Observe what Recv consumed, without changing delivery or waiting for fragments.
+	if kcp.trackFragments && kcp.rcvQueue[0].frg != 0 {
+		kcp.fragmented++
+		if kcp.rcvQueue[count-1].frg != 0 {
+			kcp.partial++
+		}
+	}
 	kcp.rcvQueue = kcp.rcvQueue[count:]
 
 	// After removing from rcvQueue, try to move more from rcvBuf
@@ -615,7 +624,7 @@ func (kcp *KCPConn) flushLocked() {
 			}
 			kcp.tsProbe = current + kcp.probeWait
 			kcp.probe |= IKCP_ASK_SEND
-			}
+		}
 	} else {
 		kcp.tsProbe = 0
 		kcp.probeWait = 0
@@ -737,7 +746,7 @@ func (kcp *KCPConn) flushLocked() {
 				}
 			}
 		}
-				}
+	}
 
 	// Flush remaining buffer
 	flushBuf()
@@ -846,7 +855,7 @@ func (kcp *KCPConn) updateRTO(rtt int32) {
 	}
 	rto := kcp.rxSrtt + max32i(int32(kcp.interval), 4*kcp.rxRttval)
 	kcp.rxRto = ibound(int32(kcp.rxMinRto), rto, IKCP_RTO_MAX)
-	}
+}
 
 // Utility functions
 func itimediff(later, earlier uint32) int32 {
