@@ -14,6 +14,7 @@ import (
 
 type simWire struct {
 	replies           []*net.UDPAddr
+	meterFrames       [][]byte
 	controlsSent      bool
 	start             time.Time
 	calls             int
@@ -38,6 +39,7 @@ func (w *simWire) WriteToUDP(frame []byte, dst *net.UDPAddr) (int, error) {
 	if len(h) == 68 && h[0] == 0 && h[1] == 2 {
 		w.mu.Lock()
 		w.replies = append(w.replies, dst)
+		w.meterFrames = append(w.meterFrames, slices.Clone(frame))
 		w.mu.Unlock()
 		return len(frame), nil
 	}
@@ -158,6 +160,7 @@ func TestDuoRoute(t *testing.T) {
 				}
 				s.pc = w
 				s.linkID = 23
+				s.targetDev.TID = 1
 				s.pwdKey = NewRC5Key(make([]byte, 32))
 				s.mtpRC5Ctx = NewRC5Key(make([]byte, 32))
 				s.certResult = &CertifyResult{SessionKey: NewRC5Key(make([]byte, 32))}
@@ -182,7 +185,7 @@ func TestDuoRoute(t *testing.T) {
 				}
 				if mode == "relay-ack" {
 					expected[2] = "renewal_ack"
-					for _, wantStage := range []string{"meter_extended_reply_plain", "relay_target_match", "relay_port_listed", "peer_first_ordered", "second_renewal_queued", "second_renewal_ack", "peer_second_ordered", "relay_check_after_second", "relay_first_written", "relay_second_written", "relay_third_written", "cutoff_check"} {
+					for _, wantStage := range []string{"meter_extended_reply_extended", "relay_target_match", "relay_port_listed", "peer_first_ordered", "second_renewal_queued", "second_renewal_ack", "peer_second_ordered", "relay_check_after_second", "relay_first_written", "relay_second_written", "relay_third_written", "cutoff_check"} {
 						if !slices.Contains(stages, wantStage) {
 							t.Errorf("missing %s from %v", wantStage, stages)
 						}
@@ -203,7 +206,20 @@ func TestDuoRoute(t *testing.T) {
 						}
 					}
 					if len(w.replies) != 1 || w.replies[0].AddrPort() != sender.AddrPort() {
-						t.Errorf("expected one reply to the sender, got %d replies", len(w.replies))
+						t.Fatalf("expected one reply to the sender, got %d replies", len(w.replies))
+					}
+					reply := w.meterFrames[0]
+					off := MTPPayloadOffset(reply[1])
+					if mode == "relay-ack" {
+						if off != 14 || binary.LittleEndian.Uint64(reply[6:14]) != s.targetDev.TID {
+							t.Fatal("relay reply must route to the camera")
+						}
+					} else if off != 6 || !slices.Contains(stages, "meter_plain_reply") {
+						t.Fatal("LAN probe must get a plain reply")
+					}
+					payload := reply[off:]
+					if reply[1]&0x80 == 0 || binary.LittleEndian.Uint64(payload[12:20]) != 2 || binary.LittleEndian.Uint64(payload[20:28]) != 1 {
+						t.Fatal("expected urgent reply with swapped peers")
 					}
 				}
 				if !slices.Equal(events, expected) {

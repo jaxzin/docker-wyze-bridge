@@ -1635,7 +1635,13 @@ func (s *Session) streamLoop() error {
 			if sessCmd == 0x10001 {
 				payOff := MTPPayloadOffset(buf[1])
 				resp := BuildMeterAckFromRequest(buf[payOff:minInt(n, payOff+68)])
-				respFrame := BuildMTPFrame(resp, true)
+				// Match the probe's route even when video uses a different path.
+				var respFrame []byte
+				if source.kind == routeUDP {
+					respFrame = BuildExtendedMTPFrame(resp, s.targetDev.TID, true)
+				} else {
+					respFrame = BuildMTPFrame(resp, true)
+				}
 				if fromAddr != nil {
 					_, writeErr := pc.WriteToUDP(respFrame, fromAddr)
 					trace.reply(buf[1], respFrame[1], writeErr)
