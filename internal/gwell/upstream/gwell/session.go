@@ -148,6 +148,7 @@ type Session struct {
 	tcpRelay         net.Conn
 
 	// KCP state
+	pause    *pauseWatch
 	dataKCP  *KCPConn
 	ctrlKCP  *KCPConn
 	convData uint32
@@ -1232,6 +1233,10 @@ func (s *Session) streamLoop() error {
 		}
 	}()
 	defer close(kcpDone)
+	if sink, ok := s.cfg.H264Writer.(pauseSink); ok {
+		s.pause = &pauseWatch{}
+		go s.pause.run(kcpDone, pc, s.dataKCP, sink)
+	}
 
 	// Start TCP relay reader BEFORE INITREQ — critical for relay-only connections
 	// (cameras with no LAN IP, like the Doorbell Pro). The camera's ACCEPT
@@ -1585,6 +1590,9 @@ func (s *Session) streamLoop() error {
 			continue
 		}
 		s.rawUDPPkts++
+		if s.pause != nil {
+			s.pause.udp.Add(1)
+		}
 		if n < 6 {
 			continue
 		}
@@ -1693,7 +1701,7 @@ func (s *Session) drainKCPRecv(trace *renewalTrace) {
 		if len(data) > 0 {
 			h264 := DecryptMTPPayload(data, s.mtpRC5Ctx, "DATA")
 			if h264 != nil && s.cfg.H264Writer != nil {
-				n, err := s.cfg.H264Writer.Write(h264)
+				n, err := s.pause.write(s.cfg.H264Writer, h264)
 				trace.videoWrite(n, err)
 			}
 		}

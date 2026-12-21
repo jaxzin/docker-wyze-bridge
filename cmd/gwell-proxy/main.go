@@ -514,7 +514,7 @@ func streamCamera(client *wyzeShimClient, reg *registry, cameraID string,
 		ServerAddr:  serverAddr,
 		CameraLanIP: info.LanIP,
 		DeviceName:  cameraID,
-		H264Writer:  tracker,
+		H264Writer:  events.observe(tracker),
 		OnStage:     events.event,
 		Devices:     devices,
 	})

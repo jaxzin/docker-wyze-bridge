@@ -53,6 +53,8 @@ type KCPConn struct {
 	conv uint32
 	mu   sync.Mutex
 
+	directDataACKs uint32 // Count of immediate ACKs generated, not delivery confirmation.
+
 	// Send state
 	sndUna  uint32
 	peerUna uint32 // Highest valid cumulative acknowledgment observed on the wire.
