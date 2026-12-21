@@ -94,11 +94,20 @@ func (tc *tokenCache) isValid() bool {
 // answer "did we get any video at all?" in one log line.
 type writeTracker struct {
 	onFirst   func()
-	inner     *stream.FFmpegPublisher
+	inner     io.Writer
+	cleaner   *duoAnnexB
 	dump      io.WriteCloser // nil when --dump-h264 isn't set
 	lastWrite atomic.Int64   // unix nano
 	bytesIn   atomic.Uint64  // raw bytes received from the P2P pipeline
 	bytesOut  atomic.Uint64  // bytes actually forwarded to ffmpeg
+}
+
+func newVideoTracker(inner io.Writer, camera string) *writeTracker {
+	w := &writeTracker{inner: inner}
+	if camera == "north" || camera == "east" {
+		w.cleaner = &duoAnnexB{}
+	}
+	return w
 }
 
 func (w *writeTracker) Write(p []byte) (int, error) {
@@ -109,7 +118,31 @@ func (w *writeTracker) Write(p []byte) (int, error) {
 		_, _ = w.dump.Write(p)
 	}
 
+	if w.cleaner == nil {
+		return w.publish(p)
+	}
+	if _, err := w.publish(w.cleaner.filter(p, false)); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func (w *writeTracker) flushVideo() error {
+	if w.cleaner == nil {
+		return nil
+	}
+	_, err := w.publish(w.cleaner.filter(nil, true))
+	return err
+}
+
+func (w *writeTracker) publish(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
 	n, err := w.inner.Write(p)
+	if n != len(p) && err == nil {
+		err = io.ErrShortWrite
+	}
 	if n > 0 {
 		if w.lastWrite.Swap(time.Now().UnixNano()) == 0 && w.onFirst != nil {
 			w.onFirst()
@@ -464,7 +497,7 @@ func streamCamera(client *wyzeShimClient, reg *registry, cameraID string,
 	// them to --dump-h264 for offline ffprobe inspection, while
 	// tracking last-write time for the deadman switch and byte counts
 	// for the session-end summary.
-	tracker := &writeTracker{inner: ffmpeg}
+	tracker := newVideoTracker(ffmpeg, events.camera)
 	tracker.onFirst = func() { events.event("first_video") }
 	defer tracker.Close()
 	// Session-end summary — one log line tells you whether the session
@@ -531,7 +564,11 @@ func streamCamera(client *wyzeShimClient, reg *registry, cameraID string,
 	// camera tries.
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- sess.Run(cameraID)
+		err := sess.Run(cameraID)
+		if flushErr := tracker.flushVideo(); err == nil {
+			err = flushErr
+		}
+		errCh <- err
 	}()
 
 	// Wait for either: streaming started (give it time), error, or stop
