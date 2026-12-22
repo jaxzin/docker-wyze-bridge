@@ -1705,7 +1705,8 @@ func (s *Session) drainKCPRecv(trace *renewalTrace) {
 		trace.dataMessage()
 		s.streamDataBytes += len(data)
 		if len(data) > 0 {
-			h264 := DecryptMTPPayload(data, s.mtpRC5Ctx, "DATA")
+			observer, _ := s.cfg.H264Writer.(avObserver)
+			h264 := decodeWithObserver(data, s.mtpRC5Ctx, "DATA", observer)
 			if h264 != nil && s.cfg.H264Writer != nil {
 				n, err := s.pause.write(s.cfg.H264Writer, h264)
 				trace.videoWrite(n, err)

@@ -15,10 +15,12 @@ import (
 
 // Numeric metadata only. Never retain the encoded data or absolute camera clock in a report.
 type pictureInterval struct {
+	av                  avWindow
 	AtMS, DeltaMS       int64
 	Pictures, Keyframes uint32
 }
 type eastEvidence struct {
+	av avMeter
 	// The single video writer owns these three values.
 	previous       int64
 	pictures, keys uint32
@@ -48,8 +50,9 @@ func (e *eastEvidence) clock(payload []byte) {
 	if ms <= 0 {
 		return
 	}
+	window := e.av.take()
 	if e.previous != 0 {
-		x := pictureInterval{time.Now().UnixMilli(), ms - e.previous, e.pictures, e.keys}
+		x := pictureInterval{av: window, AtMS: time.Now().UnixMilli(), DeltaMS: ms - e.previous, Pictures: e.pictures, Keyframes: e.keys}
 		e.mu.Lock()
 		if e.used == len(e.recent) {
 			copy(e.recent[:], e.recent[1:])
@@ -64,6 +67,7 @@ func (e *eastEvidence) clock(payload []byte) {
 }
 
 type inputSummary struct {
+	AV                  map[string][]uint64 `json:"AV,omitempty"`
 	PauseMS, SampleMS   int64
 	Fragmented, Partial int64 // -1 when either endpoint of the counter delta was unavailable
 	FailedWrites        uint64
@@ -114,6 +118,7 @@ func (v *eastVideo) summary(now int64) *inputSummary {
 		}
 	}
 	e.mu.Unlock()
+	r.AV = avColumns(r.Intervals)
 	v.armed = 0
 	return r
 }
@@ -150,6 +155,11 @@ func (x inputRecord) emit(last, now time.Time) time.Time {
 		return last
 	}
 	b, err := json.Marshal(x.summary)
+	if len(b) > 3072 && x.summary.AV != nil {
+		// Keep the existing report if the additional series does not fit.
+		x.summary.AV = nil
+		b, err = json.Marshal(x.summary)
+	}
 	if err != nil || len(b) > 3072 {
 		return last
 	}
