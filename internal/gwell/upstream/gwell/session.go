@@ -1216,6 +1216,16 @@ func (s *Session) streamLoop() error {
 	s.dataKCP.LogPrefix = s.prefix + " DATA"
 	s.ctrlKCP.LogPrefix = s.prefix + " CTRL"
 
+	// Only the East diagnostic writer implements gapSink. Install before
+	// either loop starts. A session owns its history and its socket counter.
+	if _, ok := s.cfg.H264Writer.(pauseSink); ok {
+		s.pause = &pauseWatch{}
+		if w, ok := s.cfg.H264Writer.(gapSink); ok && s.dataKCP.rcvWnd == 512 {
+			meter := &gapHistory{high: s.dataKCP.rcvNxt, udp: s.pause.udp.Load}
+			s.dataKCP.gaps = meter
+			w.DuoGapHistory(meter.snapshot)
+		}
+	}
 	// KCP update goroutine
 	kcpDone := make(chan struct{})
 	go func() {
@@ -1234,7 +1244,6 @@ func (s *Session) streamLoop() error {
 	}()
 	defer close(kcpDone)
 	if sink, ok := s.cfg.H264Writer.(pauseSink); ok {
-		s.pause = &pauseWatch{}
 		go s.pause.run(kcpDone, pc, s.dataKCP, sink)
 	}
 
@@ -1626,7 +1635,7 @@ func (s *Session) streamLoop() error {
 
 			if fromAddr != nil {
 				s.directACKs(buf[:n], func(ack []byte) {
-					s.sendRoute(source, BuildMTPFrame(ack, false))
+					s.sendObserved(source, BuildMTPFrame(ack, false), true)
 				})
 			}
 

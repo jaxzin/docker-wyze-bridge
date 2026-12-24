@@ -124,24 +124,33 @@ func (s *Session) receiveMTP(frame []byte, r mtpRoute) uint32 {
 }
 
 func (s *Session) sendRoute(r mtpRoute, data []byte) {
+	s.writeRoute(r, data)
+}
+
+func (s *Session) writeRoute(r mtpRoute, data []byte) bool {
 	switch r.kind {
 	case routeLAN:
-		s.pc.WriteToUDP(data, net.UDPAddrFromAddrPort(r.peer))
+		n, err := s.pc.WriteToUDP(data, net.UDPAddrFromAddrPort(r.peer))
+		return err == nil && n == len(data)
 	case routeUDP:
 		ext := BuildExtendedMTPFrame(data[6:], s.targetDev.TID, data[1]&0x80 != 0)
-		s.pc.WriteToUDP(ext, net.UDPAddrFromAddrPort(r.peer))
+		n, err := s.pc.WriteToUDP(ext, net.UDPAddrFromAddrPort(r.peer))
+		return err == nil && n == len(ext)
 	case routeTCP:
 		tcpData := append([]byte(nil), data...)
 		tcpData[1] &^= 0x10
 		s.tcpRelay.SetWriteDeadline(time.Now().Add(3 * time.Second))
-		s.tcpRelay.Write(tcpData)
+		n, err := s.tcpRelay.Write(tcpData)
+		return err == nil && n == len(tcpData)
 	case routePass:
 		if s.serverUDPAddr != nil && s.cfg.Token != nil && s.certResult != nil {
 			wrapped := BuildPassthroughData(s.cfg.Token, s.routingSessionID, s.nextSqnum(),
 				s.targetDev.TID, s.linkID, data, s.certResult.SessionKey, s.pwdKey)
-			s.pc.WriteToUDP(wrapped, s.serverUDPAddr)
+			n, err := s.pc.WriteToUDP(wrapped, s.serverUDPAddr)
+			return err == nil && n == len(wrapped)
 		}
 	}
+	return false
 }
 
 func (s *Session) sendMTP(data []byte) {
@@ -150,7 +159,7 @@ func (s *Session) sendMTP(data []byte) {
 	}
 	r, candidates := s.routeSnapshot()
 	if r.kind != routePending {
-		s.sendRoute(r, data)
+		s.sendObserved(r, data, false)
 		return
 	}
 	// Preserve discovery fan-out only until a route is established.

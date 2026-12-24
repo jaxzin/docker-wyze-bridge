@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"log"
 	"sync"
+	"time"
 )
 
 const (
@@ -53,6 +54,7 @@ type KCPConn struct {
 	conv uint32
 	mu   sync.Mutex
 
+	gaps                *gapHistory
 	trackFragments      bool
 	fragmented, partial uint64
 	directDataACKs      uint32 // Count of immediate ACKs generated, not delivery confirmation.
@@ -293,14 +295,23 @@ func (kcp *KCPConn) Input(data []byte) int {
 						copy(seg.data, data[:length])
 					}
 					kcp.parseData(seg)
+					if kcp.gaps != nil {
+						kcp.gaps.push(sn, len(kcp.rcvBuf), time.Now())
+					}
 				} else {
 					// SN < rcvNxt — old/duplicate segment
 					kcp.snDropOld++
+					if kcp.gaps != nil {
+						kcp.gaps.old(false)
+					}
 					kcp.lastDropSN = sn
 				}
 			} else {
 				// SN >= rcvNxt + rcvWnd — too far ahead
 				kcp.snDropAhead++
+				if kcp.gaps != nil {
+					kcp.gaps.old(true)
+				}
 				kcp.lastDropSN = sn
 			}
 

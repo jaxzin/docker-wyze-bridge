@@ -67,6 +67,9 @@ func (e *eastEvidence) clock(payload []byte) {
 }
 
 type inputSummary struct {
+	ACK                 []int64             `json:"ACK,omitempty"`
+	KCP                 *[][]int64          `json:"KCP,omitempty"`
+	KCPTrimmed          bool                `json:"KCPTrimmed,omitempty"`
 	AV                  map[string][]uint64 `json:"AV,omitempty"`
 	PauseMS, SampleMS   int64
 	Fragmented, Partial int64 // -1 when either endpoint of the counter delta was unavailable
@@ -74,6 +77,7 @@ type inputSummary struct {
 	Intervals           []pictureInterval
 }
 type eastVideo struct {
+	gaps func(int64) ([][]int64, []int64, bool)
 	observedVideo
 	counts *eastEvidence
 	// Only the existing pause sampler accesses this state.
@@ -81,6 +85,8 @@ type eastVideo struct {
 	ready, baseReady                                              bool
 	fragmented, partial, baseFragments, basePartial, baseFailures uint64
 }
+
+func (v *eastVideo) DuoGapHistory(snapshot func(int64) ([][]int64, []int64, bool)) { v.gaps = snapshot }
 
 func (v *eastVideo) DuoPause(gap int64, samples []gwell.PauseSample) {
 	v.observedVideo.DuoPause(gap, samples)
@@ -119,6 +125,12 @@ func (v *eastVideo) summary(now int64) *inputSummary {
 	}
 	e.mu.Unlock()
 	r.AV = avColumns(r.Intervals)
+	if v.gaps != nil {
+		rows, ack, trim := v.gaps(v.armed - 4000)
+		r.KCP = &rows
+		r.ACK = ack
+		r.KCPTrimmed = trim
+	}
 	v.armed = 0
 	return r
 }
@@ -154,6 +166,11 @@ func (x inputRecord) emit(last, now time.Time) time.Time {
 	if !last.IsZero() && now.Sub(last) < 30*time.Second {
 		return last
 	}
+	// Keep the pre-existing clock and AV evidence at its original priority.
+	rows, ack, trimmed := x.summary.KCP, x.summary.ACK, x.summary.KCPTrimmed
+	x.summary.ACK = nil
+	x.summary.KCP = nil
+	x.summary.KCPTrimmed = false
 	b, err := json.Marshal(x.summary)
 	if len(b) > 3072 && x.summary.AV != nil {
 		// Keep the existing report if the additional series does not fit.
@@ -162,6 +179,18 @@ func (x inputRecord) emit(last, now time.Time) time.Time {
 	}
 	if err != nil || len(b) > 3072 {
 		return last
+	}
+	if rows != nil {
+		x.summary.ACK = ack
+		for n := len(*rows); n >= 0; n-- {
+			cut := (*rows)[:n]
+			x.summary.KCP = &cut
+			x.summary.KCPTrimmed = trimmed || n < len(*rows)
+			if full, marshalErr := json.Marshal(x.summary); marshalErr == nil && len(full) <= 3072 {
+				b = full
+				break
+			}
+		}
 	}
 	fmt.Fprintf(x.out, "duo stage=input_after_pause summary=%s\n", b)
 	return now
