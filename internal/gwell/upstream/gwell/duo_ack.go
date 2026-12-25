@@ -57,7 +57,7 @@ func (kcp *KCPConn) immediateACK(sn, ts uint32) []byte {
 	if itimediff(sn, kcp.rcvNxt+kcp.rcvWnd) >= 0 {
 		return nil
 	}
-
+	kcp.directDataACKs++
 	ack := make([]byte, IKCP_OVERHEAD)
 	encodeSeg(ack, &kcpSeg{conv: kcp.conv, cmd: IKCP_CMD_ACK, sn: sn, ts: ts, una: kcp.rcvNxt, wnd: kcp.availableWindow()})
 	return ack

@@ -105,6 +105,7 @@ func (tc *tokenCache) isValid() bool {
 // offline ffprobe (--dump-h264 <dir>), and counts bytes for the
 // session-end summary and the status stream.
 type writeTracker struct {
+	onFirst   func()
 	cleaner   *duoAnnexB
 	inner     io.Writer      // the session's NAL escaper
 	dump      io.WriteCloser // nil when --dump-h264 isn't set
@@ -157,7 +158,9 @@ func (w *writeTracker) publish(p []byte) (int, error) {
 	}
 
 	if n > 0 {
-		w.lastWrite.Store(time.Now().UnixNano())
+		if w.lastWrite.Swap(time.Now().UnixNano()) == 0 && w.onFirst != nil {
+			w.onFirst()
+		}
 		w.bytesOut.Add(uint64(n))
 		if w.stats != nil {
 			w.stats.add(n)
@@ -213,6 +216,7 @@ func main() {
 	flag.DurationVar(&opts.reconnectDelay, "reconnect-delay", reconnectDelay, "wait between a session end and the next attempt (doubles on consecutive failed handshakes, max 1m)")
 	statusFD := flag.Int("status-fd", 0, "if set, write a JSON status line with per-camera data counters to this inherited fd every 10s")
 	flag.Parse()
+	enableDuoEvents()
 
 	log.SetFlags(log.Ldate | log.Ltime | log.Lmicroseconds)
 	log.Println("[main] Wyze GWell P2P proxy starting")
@@ -419,15 +423,16 @@ func streamCamera(client *wyzeShimClient, cameraID string, sink io.Writer, stop 
 	}
 	log.Printf("[%s] Starting stream: %s (LAN IP: %s)", cameraID, info.StreamName, info.LanIP)
 
-	var camera string
-	switch info.StreamName {
-	case "north_sky_cam":
-		camera = "north"
-	case "east_sky_cam":
-		camera = "east"
-	}
-	tracker := newVideoTracker(sink, camera)
+	events := newDuoEvents(duoOutput, info.StreamName, time.Now())
+	events.event("waiting")
+	defer func() {
+		if err != nil {
+			events.event("retry")
+		}
+	}()
+	tracker := newVideoTracker(sink, events.camera)
 	tracker.stats = statsFor(cameraID)
+	tracker.onFirst = func() { events.event("first_video") }
 	defer tracker.Close()
 	defer func() {
 		in := tracker.bytesIn.Load()
@@ -470,6 +475,7 @@ func streamCamera(client *wyzeShimClient, cameraID string, sink io.Writer, stop 
 	defer safe.OnPanic(unlock)
 	log.Printf("[%s] Acquired connect lock, starting P2P session", cameraID)
 	handshakes.started(time.Now())
+	events.event("connect")
 	controlBrk.videoStarting()
 
 	token, serverAddr, devices := getSharedState()
@@ -479,7 +485,8 @@ func streamCamera(client *wyzeShimClient, cameraID string, sink io.Writer, stop 
 		ServerAddr:   serverAddr,
 		CameraLanIP:  info.LanIP,
 		DeviceName:   cameraID,
-		H264Writer:   tracker,
+		H264Writer:   events.observe(tracker),
+		OnStage:      events.event,
 		Devices:      devices,
 		StallTimeout: opts.stallTimeout,
 		OnStreaming: func() {
@@ -508,6 +515,7 @@ func streamCamera(client *wyzeShimClient, cameraID string, sink io.Writer, stop 
 	for {
 		select {
 		case err := <-errCh:
+			events.event("session_error")
 			if err == nil {
 				err = errors.New("stream loop exited")
 			}
@@ -525,6 +533,11 @@ func streamCamera(client *wyzeShimClient, cameraID string, sink io.Writer, stop 
 				last = started
 			}
 			if time.Since(last) > opts.deadmanTimeout {
+				if tracker.lastWriteTime().IsZero() {
+					events.event("no_video")
+				} else {
+					events.event("video_stalled")
+				}
 				sess.Close()
 				return false, fmt.Errorf("deadman timeout: no stream data for %s", opts.deadmanTimeout)
 			}

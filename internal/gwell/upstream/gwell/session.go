@@ -169,7 +169,7 @@ type Session struct {
 	tcpRelay         net.Conn
 
 	// KCP state
-
+	pause    *pauseWatch
 	dataKCP  *KCPConn
 	ctrlKCP  *KCPConn
 	convData uint32
@@ -1234,6 +1234,16 @@ func (s *Session) streamLoop() error {
 	s.dataKCP.LogPrefix = s.prefix + " DATA"
 	s.ctrlKCP.LogPrefix = s.prefix + " CTRL"
 
+	// Only the East diagnostic writer implements gapSink. Install before
+	// either loop starts. A session owns its history and its socket counter.
+	if _, ok := s.cfg.H264Writer.(pauseSink); ok {
+		s.pause = &pauseWatch{}
+		if w, ok := s.cfg.H264Writer.(gapSink); ok && s.dataKCP.rcvWnd == 512 {
+			meter := &gapHistory{high: s.dataKCP.rcvNxt, udp: s.pause.udp.Load}
+			s.dataKCP.gaps = meter
+			w.DuoGapHistory(meter.snapshot)
+		}
+	}
 	// KCP update goroutine
 	kcpDone := make(chan struct{})
 	safe.Go(safe.Name{s.prefix, "kcp update"}, func() {
@@ -1251,6 +1261,9 @@ func (s *Session) streamLoop() error {
 		}
 	}, s.closeNow)
 	defer close(kcpDone)
+	if sink, ok := s.cfg.H264Writer.(pauseSink); ok {
+		safe.Go(safe.Name{s.prefix, "pause observation"}, func() { s.pause.run(kcpDone, pc, s.dataKCP, sink) })
+	}
 
 	// Start TCP relay reader BEFORE INITREQ — critical for relay-only connections
 	// (cameras with no LAN IP, like the Doorbell Pro). The camera's ACCEPT
@@ -1273,6 +1286,7 @@ func (s *Session) streamLoop() error {
 	binary.LittleEndian.PutUint32(avKey[0:4], 2)
 	initreqPayload := BuildAVStreamCtlINITREQ(streamID, 1, 1, 0, avKey)
 
+	trace := renewalTrace{session: s}
 	kcpSN := uint32(0)
 	acceptReceived := false
 	initDeadline := time.Now().Add(60 * time.Second)
@@ -1333,8 +1347,8 @@ func (s *Session) streamLoop() error {
 					resp := BuildMeterAckFromRequest(buf[payOff:minInt(n, payOff+68)])
 					respFrame := BuildMTPFrame(resp, true)
 					if fromAddr != nil {
-						pc.WriteToUDP(respFrame, fromAddr)
-
+						_, writeErr := pc.WriteToUDP(respFrame, fromAddr)
+						trace.reply(buf[1], respFrame[1], writeErr)
 					}
 					for _, addr := range s.lanMTPAddrs {
 						pc.WriteToUDP(respFrame, addr)
@@ -1471,6 +1485,7 @@ func (s *Session) streamLoop() error {
 	lastMeterProbe := time.Now()
 	lastStreamRenew := time.Now()
 
+	defer trace.observe(true)
 	for !s.isClosed() {
 		// Stall check: a dead relay does not come back inside the same
 		// session. End the loop so the caller reconnects at once.
@@ -1490,6 +1505,7 @@ func (s *Session) streamLoop() error {
 			}
 		}
 
+		trace.observe(false)
 		// AVSTREAM session renewal every 15 seconds.
 		// The Wyze doorbell firmware (battery-design lineage) has a ~20-25s
 		// live-view session window. Without periodic INITREQ renewals on the
@@ -1499,9 +1515,9 @@ func (s *Session) streamLoop() error {
 		// the camera a viewer is still active and resets its session timer.
 		if time.Since(lastStreamRenew) > 15*time.Second {
 			renewPayload := BuildAVStreamCtlINITREQ(streamID, 1, 1, 0, avKey)
-			s.ctrlKCP.Send(renewPayload)
+			rc := s.ctrlKCP.Send(renewPayload)
 			s.ctrlKCP.Flush()
-
+			trace.sent(rc)
 			log.Printf("%s sent INITREQ renewal (stream keepalive)", s.prefix)
 			lastStreamRenew = time.Now()
 		}
@@ -1540,12 +1556,15 @@ func (s *Session) streamLoop() error {
 			// Relay servers are simple forwarders that only understand MTP
 			// frames — they ignore GUTES (0x7E/0x7F) frames. Without periodic
 			// re-registration the relay tears down after ~20s.
-
+			active, _ := s.routeSnapshot()
+			trace.registration(active, s.udpRelayTargets)
 			if len(s.udpRelayTargets) > 0 {
 				regFrame := BuildTCPRelayRegister(s.linkID, token.AccessID, s.targetDev.TID)
 				for _, rt := range s.udpRelayTargets {
-					pc.WriteToUDP(regFrame, rt.Addr)
-
+					_, writeErr := pc.WriteToUDP(regFrame, rt.Addr)
+					if active.kind == routeUDP && sameEndpoint(active, rt) {
+						trace.registered(writeErr)
+					}
 				}
 				// Also tell the P2P server that the relay is still in use
 				var relayPorts []uint16
@@ -1618,7 +1637,7 @@ func (s *Session) streamLoop() error {
 								s.lastMeterRecv = time.Now()
 							}
 						}
-						s.drainKCPRecv()
+						s.drainKCPRecv(&trace)
 					}
 				default:
 					keepDraining = false
@@ -1630,11 +1649,13 @@ func (s *Session) streamLoop() error {
 		n, fromAddr, readErr := pc.ReadFromUDP(buf)
 		if readErr != nil {
 			// Check KCP receive queues even on timeout
-			s.drainKCPRecv()
+			s.drainKCPRecv(&trace)
 			continue
 		}
 		s.rawUDPPkts++
-
+		if s.pause != nil {
+			s.pause.udp.Add(1)
+		}
 		if n < 6 {
 			continue
 		}
@@ -1658,10 +1679,17 @@ func (s *Session) streamLoop() error {
 
 			// Feed MTP to KCP
 			sessCmd := s.receiveMTP(buf[:n], source)
+			if sessCmd == 0x10001 {
+				trace.meterRequest(source)
+			} else if sessCmd == 0x10002 {
+				trace.meterAck(source)
+			} else if sessCmd == 0x10021 || sessCmd == 0x10024 {
+				trace.relayControl(buf[:n], fromAddr)
+			}
 
 			if fromAddr != nil {
 				s.directACKs(buf[:n], func(ack []byte) {
-					s.sendRoute(source, BuildMTPFrame(ack, false))
+					s.sendObserved(source, BuildMTPFrame(ack, false), true)
 				})
 			}
 
@@ -1678,13 +1706,13 @@ func (s *Session) streamLoop() error {
 					respFrame = BuildMTPFrame(resp, true)
 				}
 				if fromAddr != nil {
-					pc.WriteToUDP(respFrame, fromAddr)
-
+					_, writeErr := pc.WriteToUDP(respFrame, fromAddr)
+					trace.reply(buf[1], respFrame[1], writeErr)
 				}
 			}
 
 			// Drain KCP receive queues
-			s.drainKCPRecv()
+			s.drainKCPRecv(&trace)
 		} else {
 			decrypted, _ := TryDecrypt(buf, n, result.SessionKey, s.pwdKey)
 			if decrypted != nil {
@@ -1734,22 +1762,22 @@ func (s *Session) logDeathDiagnostics() {
 }
 
 // drainKCPRecv processes all available data from KCP receive queues.
-func (s *Session) drainKCPRecv() {
+func (s *Session) drainKCPRecv(trace *renewalTrace) {
 	for {
 		data := s.dataKCP.Recv()
 		if data == nil {
 			break
 		}
 		s.streamPkts++
-
+		trace.dataMessage()
 		s.streamDataBytes += len(data)
 		s.lastMediaAt = time.Now()
 		if len(data) > 0 {
-
-			h264 := DecryptMTPPayload(data, s.mtpRC5Ctx, "DATA")
+			observer, _ := s.cfg.H264Writer.(avObserver)
+			h264 := decodeWithObserver(data, s.mtpRC5Ctx, "DATA", observer)
 			if h264 != nil && s.cfg.H264Writer != nil {
-				s.cfg.H264Writer.Write(h264)
-
+				n, err := s.pause.write(s.cfg.H264Writer, h264)
+				trace.videoWrite(n, err)
 			}
 		}
 	}
@@ -1766,7 +1794,7 @@ func (s *Session) drainKCPRecv() {
 			// Parse AVSTREAMCTL messages (type=0x03)
 			if len(data) >= 12 && data[0] == 0x03 {
 				avAction := binary.LittleEndian.Uint32(data[8:12])
-
+				trace.control(avAction)
 				avActionName := fmt.Sprintf("0x%X", avAction)
 				switch avAction {
 				case 1:

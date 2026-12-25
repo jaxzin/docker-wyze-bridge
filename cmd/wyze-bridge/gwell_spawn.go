@@ -23,6 +23,15 @@ import (
 	"github.com/IDisposable/docker-wyze-bridge/internal/safe"
 )
 
+// Keep the original writer alive across helper retries. stdout and stderr
+// remain suppressed by the deployment, even on early startup failures.
+var duoEventPipe = func() *os.File {
+	if os.Getenv("DUO_EVENT_PIPE") != "3" {
+		return nil
+	}
+	return os.NewFile(3, "duo-events")
+}()
+
 // spawnGwellProxy runs the gwell-proxy subprocess for the lifetime of
 // ctx, restarting it on unexpected exit. The proxy serves each Gwell
 // P2P camera as MPEG-TS on loopback, and go2rtc pulls it from there; it
@@ -168,6 +177,11 @@ func runGwellProxyOnce(ctx context.Context, bin string, baseArgs []string, resta
 	cmd.Stdout, cmd.Stderr = stdoutW, stderrW
 	if statusW != nil {
 		cmd.ExtraFiles = []*os.File{statusW}
+		// Status remains fd 3. The separate allowlisted diagnostics stream uses fd 4.
+		if duoEventPipe != nil {
+			cmd.ExtraFiles = append(cmd.ExtraFiles, duoEventPipe)
+			cmd.Env = append(cmd.Environ(), "DUO_EVENT_PIPE=4")
+		}
 	}
 	err = cmd.Start()
 	// The child has its own copies now; ours must go or EOF never comes.

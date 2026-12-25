@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"log"
 	"sync"
+	"time"
 )
 
 const (
@@ -53,9 +54,15 @@ type KCPConn struct {
 	conv uint32
 	mu   sync.Mutex
 
+	gaps                *gapHistory
+	trackFragments      bool
+	fragmented, partial uint64
+	directDataACKs      uint32 // Count of immediate ACKs generated, not delivery confirmation.
+
 	// Send state
-	sndUna uint32
-	sndNxt uint32
+	sndUna  uint32
+	peerUna uint32 // Highest valid cumulative acknowledgment observed on the wire.
+	sndNxt  uint32
 
 	// Receive state
 	rcvNxt uint32
@@ -248,6 +255,11 @@ func (kcp *KCPConn) Input(data []byte) int {
 		}
 
 		kcp.rmtWnd = uint32(wnd)
+		// SndUna can also advance on a selective ACK. Keep the peer's
+		// ordered receive position separate, solely for diagnostics.
+		if itimediff(una, kcp.peerUna) > 0 && itimediff(una, kcp.sndNxt) <= 0 {
+			kcp.peerUna = una
+		}
 
 		// Process UNA — remove all segments from sndBuf with sn < una
 		kcp.parseUna(una)
@@ -283,14 +295,23 @@ func (kcp *KCPConn) Input(data []byte) int {
 						copy(seg.data, data[:length])
 					}
 					kcp.parseData(seg)
+					if kcp.gaps != nil {
+						kcp.gaps.push(sn, len(kcp.rcvBuf), time.Now())
+					}
 				} else {
 					// SN < rcvNxt — old/duplicate segment
 					kcp.snDropOld++
+					if kcp.gaps != nil {
+						kcp.gaps.old(false)
+					}
 					kcp.lastDropSN = sn
 				}
 			} else {
 				// SN >= rcvNxt + rcvWnd — too far ahead
 				kcp.snDropAhead++
+				if kcp.gaps != nil {
+					kcp.gaps.old(true)
+				}
 				kcp.lastDropSN = sn
 			}
 
@@ -425,6 +446,13 @@ func (kcp *KCPConn) Recv() []byte {
 		count++
 		if seg.frg == 0 {
 			break
+		}
+	}
+	// Observe what Recv consumed, without changing delivery or waiting for fragments.
+	if kcp.trackFragments && kcp.rcvQueue[0].frg != 0 {
+		kcp.fragmented++
+		if kcp.rcvQueue[count-1].frg != 0 {
+			kcp.partial++
 		}
 	}
 	kcp.rcvQueue = kcp.rcvQueue[count:]

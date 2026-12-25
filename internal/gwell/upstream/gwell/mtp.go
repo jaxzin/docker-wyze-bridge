@@ -434,6 +434,10 @@ func FeedMTPToKCP(buf []byte, n int, dataKCP, ctrlKCP *KCPConn, convData, convCt
 // Format: [type(1)][flags(1)][total_len(2, LE)][RC5-encrypted payload...]
 // Returns decoded H.264 data for type=0x04 AV frames, or nil.
 func DecryptMTPPayload(data []byte, rc5Key *RC5Key, channel string) []byte {
+	return decodeWithObserver(data, rc5Key, channel, nil)
+}
+
+func decodeWithObserver(data []byte, rc5Key *RC5Key, channel string, observer avObserver) []byte {
 	if len(data) < 4 {
 		return nil
 	}
@@ -466,15 +470,7 @@ func DecryptMTPPayload(data []byte, rc5Key *RC5Key, channel string) []byte {
 		if totalLen > 4 && totalLen <= len(data) {
 			avPayload = data[4:totalLen]
 		}
-		if len(avPayload) >= 28 && avPayload[0] == 0xFF && avPayload[1] == 0xFF &&
-			avPayload[2] == 0xFF && avPayload[3] == 0x88 {
-			h264Data := avPayload[28:]
-			if len(h264Data) > 0 {
-				return h264Data
-			}
-		} else if len(avPayload) > 0 {
-			return avPayload
-		}
+		return stripAV(avPayload, totalLen >= 4 && totalLen <= len(data), observer)
 	}
 	return nil
 }
@@ -631,4 +627,24 @@ func LogMTPStats(prefix string, dataKCP, ctrlKCP *KCPConn, streamPkts, streamDat
 		ds.RcvNxt, ds.SndUna, ds.SndNxt, ds.RmtWnd, ds.CWnd)
 	log.Printf("  CTRL-KCP: rcvNxt=%d sndUna=%d sndNxt=%d",
 		cs.RcvNxt, cs.SndUna, cs.SndNxt)
+}
+
+// Optional and local to the existing writer. Implementations must observe
+// synchronously and leave the caller's buffer unchanged.
+type avObserver interface {
+	DuoAVChunk(payload []byte, marked, valid bool)
+}
+
+func stripAV(p []byte, valid bool, observer avObserver) []byte {
+	marked := len(p) >= 4 && p[0] == 0xff && p[1] == 0xff && p[2] == 0xff && p[3] == 0x88
+	if observer != nil {
+		observer.DuoAVChunk(p, marked, valid)
+	}
+	if marked && len(p) >= 28 {
+		p = p[28:]
+	}
+	if len(p) == 0 {
+		return nil
+	}
+	return p
 }

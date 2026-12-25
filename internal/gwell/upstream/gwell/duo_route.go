@@ -159,7 +159,7 @@ func (s *Session) sendMTP(data []byte) {
 	}
 	r, candidates := s.routeSnapshot()
 	if r.kind != routePending {
-		s.sendRoute(r, data)
+		s.sendObserved(r, data, false)
 		return
 	}
 	// Preserve discovery fan-out only until a route is established.

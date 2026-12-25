@@ -5,11 +5,13 @@ import "bytes"
 // One per Duo session. Video goes straight through. Keep only a possible
 // split Annex B prefix and enough bytes to recognize one Gwell clock SEI.
 type duoAnnexB struct {
-	zeros  int
-	prefix int
-	skip   bool
-	sei    []byte
-	out    []byte
+	evidence *eastEvidence
+	slice    byte
+	zeros    int
+	prefix   int
+	skip     bool
+	sei      []byte
+	out      []byte
 }
 
 var startCode = []byte{0, 0, 0, 1}
@@ -31,6 +33,9 @@ func (f *duoAnnexB) clockEnd(ebsp []byte) bool {
 		if n == len(raw) {
 			valid := i == len(ebsp)-1 && raw[0] == 5 && raw[1] == 54 &&
 				bytes.Contains(raw[2:56], []byte("gwell-sei: 1.0.1")) && raw[56] == 0x80
+			if valid && f.evidence != nil {
+				f.evidence.clock(raw[2:56])
+			}
 			return valid
 		}
 	}
@@ -43,6 +48,14 @@ func (f *duoAnnexB) release() {
 }
 
 func (f *duoAnnexB) payload(b byte) {
+	if f.slice != 0 {
+		// The first Exp-Golomb value is first_mb_in_slice. Its zero code
+		// is a single high bit. Additional slices do not start pictures.
+		if b&0x80 != 0 {
+			f.evidence.picture(f.slice == 5)
+		}
+		f.slice = 0
+	}
 	if f.skip {
 		return
 	}
@@ -76,6 +89,9 @@ func (f *duoAnnexB) filter(p []byte, final bool) []byte {
 	f.out = f.out[:0]
 	for _, b := range p {
 		if f.prefix != 0 {
+			if f.evidence != nil && (b&31 == 1 || b&31 == 5) {
+				f.slice = b & 31
+			}
 			f.skip = b&31 == 0 // unspecified NAL units between video slices
 			if !f.skip {
 				f.out = append(f.out, startCode[4-f.prefix:]...)
@@ -98,6 +114,7 @@ func (f *duoAnnexB) filter(p []byte, final bool) []byte {
 		}
 		if b == 1 && f.zeros >= 2 {
 			f.release()
+			f.slice = 0
 			f.prefix = f.zeros + 1
 			f.zeros = 0
 			continue

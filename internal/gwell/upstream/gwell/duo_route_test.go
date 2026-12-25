@@ -4,6 +4,8 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -11,6 +13,9 @@ import (
 )
 
 type simWire struct {
+	replies           []*net.UDPAddr
+	meterFrames       [][]byte
+	controlsSent      bool
 	start             time.Time
 	calls             int
 	mode              string
@@ -31,6 +36,13 @@ func (w *simWire) WriteToUDP(frame []byte, dst *net.UDPAddr) (int, error) {
 	}
 	off := MTPPayloadOffset(frame[1])
 	h := frame[off:]
+	if len(h) == 68 && h[0] == 0 && h[1] == 2 {
+		w.mu.Lock()
+		w.replies = append(w.replies, dst)
+		w.meterFrames = append(w.meterFrames, slices.Clone(frame))
+		w.mu.Unlock()
+		return len(frame), nil
+	}
 	for len(h) >= 24 {
 		n := int(binary.LittleEndian.Uint32(h[20:]))
 		if n > len(h)-24 {
@@ -88,6 +100,12 @@ func (w *simWire) ReadFromUDP(buf []byte) (int, *net.UDPAddr, error) {
 		data = BuildKCPPushSegment(id|0x80000000, 0, 1, accept)
 	} else if i == 2 || i == 4 {
 		data = BuildKCPPushSegment(id, uint32(i/2-1), 2, []byte{1, 2, 3, 4})
+	} else if i == 5 && w.mode == "probe-before-accept" {
+		return copy(buf, BuildMTPFrame(BuildMeterProbe(id, 1, 2, 1), true)), w.probe, nil
+	} else if i == 5 && w.mode == "direct-first" {
+		return copy(buf, BuildMTPFrame(BuildMeterProbe(id, 1, 2, 1), true)), w.cam, nil
+	} else if i == 3 && w.mode == "relay-ack" {
+		return copy(buf, BuildExtendedMTPFrame(BuildMeterProbe(id, 1, 2, 1), 2, true)), w.relay, nil
 	} else if i == 3 && w.mode != "relay-only" && w.mode != "relay-with-pins" {
 		time.Sleep(1900 * time.Millisecond)
 		return copy(buf, meter), w.probe, nil
@@ -100,7 +118,17 @@ func (w *simWire) ReadFromUDP(buf []byte) (int, *net.UDPAddr, error) {
 		if ack != nil {
 			return copy(buf, ack), w.relay, nil
 		}
-		if time.Since(w.start) > 16*time.Second {
+		if w.mode == "relay-ack" && !w.controlsSent && time.Since(w.start) > 21*time.Second {
+			w.controlsSent = true
+			control := make([]byte, 40)
+			control[1], control[2] = 0x24, 40
+			return copy(buf, BuildMTPFrame(control, true)), w.relay, nil
+		}
+		limit := 16 * time.Second
+		if w.mode == "relay-ack" {
+			limit = 32 * time.Second
+		}
+		if time.Since(w.start) > limit {
 			w.s.Close()
 		}
 		return 0, nil, io.EOF
@@ -123,8 +151,16 @@ func TestDuoRoute(t *testing.T) {
 					relay: &net.UDPAddr{IP: net.IPv4(192, 0, 2, 2), Port: 1003}}
 				s := NewSession(SessionConfig{Token: &AccessToken{}})
 				w.s = s
+				var events, stages []string
+				s.cfg.OnStage = func(stage string) {
+					stages = append(stages, stage)
+					if strings.HasPrefix(stage, "accept_") || strings.HasPrefix(stage, "renewal_") {
+						events = append(events, stage)
+					}
+				}
 				s.pc = w
 				s.linkID = 23
+				s.targetDev.TID = 1
 				s.pwdKey = NewRC5Key(make([]byte, 32))
 				s.mtpRC5Ctx = NewRC5Key(make([]byte, 32))
 				s.certResult = &CertifyResult{SessionKey: NewRC5Key(make([]byte, 32))}
@@ -143,10 +179,56 @@ func TestDuoRoute(t *testing.T) {
 				if mode == "direct-first" || mode == "probe-before-accept" {
 					want = "media"
 				}
+				expected := []string{"accept_udp_relay", "renewal_queued", "renewal_unconfirmed"}
+				if want == "media" {
+					expected[0] = "accept_lan"
+				}
+				if mode == "relay-ack" {
+					expected[2] = "renewal_ack"
+					for _, wantStage := range []string{"meter_extended_reply_extended", "relay_target_match", "relay_port_listed", "peer_first_ordered", "second_renewal_queued", "second_renewal_ack", "peer_second_ordered", "relay_check_after_second", "relay_first_written", "relay_second_written", "relay_third_written", "cutoff_check"} {
+						if !slices.Contains(stages, wantStage) {
+							t.Errorf("missing %s from %v", wantStage, stages)
+						}
+					}
+					if slices.Contains(stages, "data_after_second") {
+						t.Error("ACK reported as data")
+					}
+				}
+				if mode == "direct-first" || mode == "relay-ack" || mode == "probe-before-accept" {
+					sender := w.cam
+					if mode == "probe-before-accept" {
+						sender = w.probe
+					}
+					if mode == "relay-ack" {
+						sender = w.relay
+						if !slices.Contains(stages, "relay_24_active_round_two") {
+							t.Error("missing short relay control")
+						}
+					}
+					if len(w.replies) != 1 || w.replies[0].AddrPort() != sender.AddrPort() {
+						t.Fatalf("expected one reply to the sender, got %d replies", len(w.replies))
+					}
+					reply := w.meterFrames[0]
+					off := MTPPayloadOffset(reply[1])
+					if mode == "relay-ack" {
+						if off != 14 || binary.LittleEndian.Uint64(reply[6:14]) != s.targetDev.TID {
+							t.Fatal("relay reply must route to the camera")
+						}
+					} else if off != 6 || !slices.Contains(stages, "meter_plain_reply") {
+						t.Fatal("LAN probe must get a plain reply")
+					}
+					payload := reply[off:]
+					if reply[1]&0x80 == 0 || binary.LittleEndian.Uint64(payload[12:20]) != 2 || binary.LittleEndian.Uint64(payload[20:28]) != 1 {
+						t.Fatal("expected urgent reply with swapped peers")
+					}
+				}
+				if !slices.Equal(events, expected) {
+					t.Errorf("events %v, want %v", events, expected)
+				}
 				if len(w.routes) != 1 || w.routes[want] < 1 {
 					t.Error("wrong path")
 				}
-				if mode == "relay-ack" && (s.ctrlKCP.Stats().SndUna < 2 || w.routes[want] != 1) {
+				if mode == "relay-ack" && (s.ctrlKCP.Stats().SndUna < 3 || w.routes[want] != 2) {
 					t.Error("renewal not acknowledged")
 				}
 				if w.first < 15*time.Second || s.streamPkts != 2 {
@@ -211,4 +293,15 @@ func TestDuoRouteConcurrent(t *testing.T) {
 		}
 	})
 	wg.Wait()
+}
+
+func TestDuoStartupStages(t *testing.T) {
+	ip := net.IPv4(192, 0, 2, 1)
+	if portStage(nil, 1, 1) != "port_unadvertised" || portStage(ip, 0, 1) != "port_unadvertised" ||
+		portStage(ip, 1, 1) != "port_retained" || portStage(ip, 1, 2) != "port_changed" {
+		t.Error("incorrect port classification")
+	}
+	if acceptStage(routeTCP) != "accept_tcp_relay" || acceptStage(routePass) != "accept_passthrough" || acceptStage(routePending) != "accept_unknown" {
+		t.Error("incorrect accept classification")
+	}
 }
