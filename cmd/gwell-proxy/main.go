@@ -105,12 +105,21 @@ func (tc *tokenCache) isValid() bool {
 // offline ffprobe (--dump-h264 <dir>), and counts bytes for the
 // session-end summary and the status stream.
 type writeTracker struct {
+	cleaner   *duoAnnexB
 	inner     io.Writer      // the session's NAL escaper
 	dump      io.WriteCloser // nil when --dump-h264 isn't set
 	lastWrite atomic.Int64   // unix nano
 	bytesIn   atomic.Uint64  // raw bytes received from the P2P pipeline
 	bytesOut  atomic.Uint64  // bytes the sink accepted
 	stats     *camStats      // the camera's counters for the status stream
+}
+
+func newVideoTracker(inner io.Writer, camera string) *writeTracker {
+	w := &writeTracker{inner: inner}
+	if camera == "north" || camera == "east" {
+		w.cleaner = &duoAnnexB{}
+	}
+	return w
 }
 
 func (w *writeTracker) Write(p []byte) (int, error) {
@@ -121,7 +130,32 @@ func (w *writeTracker) Write(p []byte) (int, error) {
 		_, _ = w.dump.Write(p)
 	}
 
+	if w.cleaner == nil {
+		return w.publish(p)
+	}
+	if _, err := w.publish(w.cleaner.filter(p, false)); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func (w *writeTracker) flushVideo() error {
+	if w.cleaner == nil {
+		return nil
+	}
+	_, err := w.publish(w.cleaner.filter(nil, true))
+	return err
+}
+
+func (w *writeTracker) publish(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
 	n, err := w.inner.Write(p)
+	if n != len(p) && err == nil {
+		err = io.ErrShortWrite
+	}
+
 	if n > 0 {
 		w.lastWrite.Store(time.Now().UnixNano())
 		w.bytesOut.Add(uint64(n))
@@ -385,7 +419,15 @@ func streamCamera(client *wyzeShimClient, cameraID string, sink io.Writer, stop 
 	}
 	log.Printf("[%s] Starting stream: %s (LAN IP: %s)", cameraID, info.StreamName, info.LanIP)
 
-	tracker := &writeTracker{inner: sink, stats: statsFor(cameraID)}
+	var camera string
+	switch info.StreamName {
+	case "north_sky_cam":
+		camera = "north"
+	case "east_sky_cam":
+		camera = "east"
+	}
+	tracker := newVideoTracker(sink, camera)
+	tracker.stats = statsFor(cameraID)
 	defer tracker.Close()
 	defer func() {
 		in := tracker.bytesIn.Load()
