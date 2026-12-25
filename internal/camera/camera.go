@@ -39,6 +39,7 @@ func (s State) String() string {
 
 // Camera represents a single managed camera with its state.
 type Camera struct {
+	recording   videoWatch
 	Info        wyzeapi.CameraInfo
 	State       State
 	Quality     string

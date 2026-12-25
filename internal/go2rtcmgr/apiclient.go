@@ -84,6 +84,7 @@ type ProducerInfo struct {
 
 // ReceiverInfo is one producer track's counters.
 type ReceiverInfo struct {
+	ID      uint64    `json:"id,omitempty"`
 	Bytes   int       `json:"bytes,omitempty"`
 	Packets int       `json:"packets,omitempty"`
 	Codec   CodecInfo `json:"codec"`

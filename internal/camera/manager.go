@@ -311,7 +311,7 @@ func (m *Manager) ConnectAll(ctx context.Context) {
 	var toConnect []*Camera
 	for _, c := range m.cameras {
 		state := c.GetState()
-		if state == StateOffline || state == StateError {
+		if state == StateOffline || (state == StateError && c.retryAllowed(time.Now())) {
 			toConnect = append(toConnect, c)
 		}
 	}
@@ -441,7 +441,9 @@ func (m *Manager) webrtcSource(name, profile string) string {
 }
 
 // HealthCheck polls go2rtc for stream status and reconnects dead streams.
-func (m *Manager) HealthCheck(ctx context.Context) {
+func (m *Manager) HealthCheck(ctx context.Context) { m.healthCheckAt(ctx, time.Now()) }
+
+func (m *Manager) healthCheckAt(ctx context.Context, now time.Time) {
 	go2rtc := m.go2rtcClient()
 	if go2rtc == nil {
 		return
@@ -464,13 +466,16 @@ func (m *Manager) HealthCheck(ctx context.Context) {
 	}
 	m.mu.RUnlock()
 
-	now := time.Now()
 	for _, cam := range cams {
 		if cam.GetState() != StateStreaming {
 			continue
 		}
 
 		info, ok := streams[cam.Name()]
+		if ok && info == nil {
+			cam.videoStalled(now, nil)
+			continue
+		}
 		if !ok || len(info.Producers) == 0 {
 			// Route through StateError with backoff so reconnectErrored's
 			// 10s ticker picks it up. Marking StateOffline used to leave
@@ -493,6 +498,15 @@ func (m *Manager) HealthCheck(ctx context.Context) {
 			// per-call (streamSourceFor is idempotent).
 			_, protocol := m.streamSourceFor(cam)
 			m.recordTUTKFailure(cam, protocol)
+			continue
+		}
+		// Reuse the native PUT-only registration. Never race the normal
+		// health check with a second restart on the same poll.
+		if cam.videoStalled(now, info) && ctx.Err() == nil {
+			m.observeVideo(cam, info, now, false)
+			if api, _ := m.claimRestart(cam, now, retryBackoffBase); api != nil {
+				m.connectCamera(ctx, cam)
+			}
 			continue
 		}
 		m.observeVideo(cam, info, now, true)
@@ -617,7 +631,7 @@ func (m *Manager) reconnectErrored(ctx context.Context) {
 			backoff := c.BackoffDuration()
 			elapsed := time.Since(c.LastSeen)
 			c.mu.RUnlock()
-			if elapsed >= backoff {
+			if elapsed >= backoff && c.retryAllowed(time.Now()) {
 				ready = append(ready, c)
 			}
 		}
