@@ -232,6 +232,7 @@ func main() {
 
 	client := newWyzeShimClient(*apiURL)
 	controlBrk = newControlBroker(openControl(client))
+	ctlSrv := startControlServer(socketCameras, os.Getenv("STATE_DIR"), log.Printf)
 	p := &proxy{
 		ctl:           controlBrk,
 		client:        client,
@@ -259,6 +260,7 @@ func main() {
 	sig := <-sigCh
 	log.Printf("[main] Received signal %v, shutting down...", sig)
 	_ = srv.Close()
+	ctlSrv.stop()
 	p.shutdown()
 	controlBrk.shutdown()
 	log.Println("[main] Shutdown complete")
@@ -480,6 +482,11 @@ func streamCamera(client *wyzeShimClient, cameraID string, sink io.Writer, stop 
 
 	token, serverAddr, devices := getSharedState()
 	var streamedFlag atomic.Bool
+	if events.camera == "east" || events.camera == "north" {
+		c := &socketCamera{controlBrk, cameraID, &streamedFlag}
+		socketCameras.setSession(info.StreamName, c)
+		defer func() { streamedFlag.Store(false); socketCameras.clearSession(info.StreamName, c) }()
+	}
 	sess := gwell.NewSession(gwell.SessionConfig{
 		Token:        token,
 		ServerAddr:   serverAddr,
