@@ -140,20 +140,6 @@ func BuildKCPPushSegment(conv uint32, sn uint32, ts uint32, data []byte) []byte 
 	return seg
 }
 
-// BuildKCPAckSegment builds a KCP ACK (cmd=82) segment.
-func BuildKCPAckSegment(conv uint32, sn uint32, ts uint32, una uint32) []byte {
-	seg := make([]byte, 24)
-	binary.LittleEndian.PutUint32(seg[0:4], conv)
-	seg[4] = 82 // ack
-	seg[5] = 0
-	binary.LittleEndian.PutUint16(seg[6:8], 128)
-	binary.LittleEndian.PutUint32(seg[8:12], ts)
-	binary.LittleEndian.PutUint32(seg[12:16], sn)
-	binary.LittleEndian.PutUint32(seg[16:20], una)
-	binary.LittleEndian.PutUint32(seg[20:24], 0)
-	return seg
-}
-
 // BuildAVStreamCtlINITREQ builds a 76-byte AVSTREAMCTL INITREQ (cmd=1).
 func BuildAVStreamCtlINITREQ(sessionID uint32, connType uint32, callAction uint32, channelField uint16, avKey []byte) []byte {
 	buf := make([]byte, 76)
@@ -528,7 +514,8 @@ func ParseMTPForAVSTREAMCTL(buf []byte, n int, convCtrl, convData uint32, accept
 		kcpLen := binary.LittleEndian.Uint32(buf[kcpStart+20 : kcpStart+24])
 
 		kcpDataStart := kcpStart + 24
-		if kcpCmd == 81 && kcpLen > 0 && n >= kcpDataStart+int(kcpLen) {
+		conv := binary.LittleEndian.Uint32(buf[kcpStart:])
+		if (conv == convCtrl || conv == convData) && kcpCmd == IKCP_CMD_PUSH && kcpLen > 0 && n >= kcpDataStart+int(kcpLen) {
 			kcpData := buf[kcpDataStart : kcpDataStart+int(kcpLen)]
 			if kcpLen >= 12 && kcpData[0] == 3 {
 				avCmd := binary.LittleEndian.Uint32(kcpData[8:12])
